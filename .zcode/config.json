@@ -1,0 +1,16 @@
+{
+  "mcp": {
+    "servers": {
+      "aoci": {
+        "type": "stdio",
+        "command": "E:/tools/aoci/aoci.exe",
+        "args": [
+          "--repo",
+          "E:/反制录屏app",
+          "mcp"
+        ],
+        "timeoutMs": 120000
+      }
+    }
+  }
+}

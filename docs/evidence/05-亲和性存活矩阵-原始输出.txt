@@ -1,0 +1,13 @@
+[0] baseline 无亲和性                      affinity=0x00  capture=REAL(抓屏里能看到窗口)  first_pixel=0x00C800
+[1] 设置 WDA_EXCLUDEFROMCAPTURE 后          affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[2] SHOW->HIDE->SHOW 之后                    affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[3a] 切全屏(样式+铺满) 之后           affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0xFFFDFF
+[3b] 还原窗口尺寸 之后                 affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[4] 最小化->还原 之后                   affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[5a] 分辨率 1920x1080 -> 1280x720 之后    affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x101010
+     (ChangeDisplaySettings set=0 back=0)
+[5b] 分辨率还原之后                     affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[6] 销毁后用同进程新 HWND 重建       affinity=0x00  capture=REAL(抓屏里能看到窗口)  first_pixel=0x00C800
+[7a] 新窗口重新设置亲和性            affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+[7b] 取消置顶(另起一个 topmost 窗口压在上面) 之后 affinity=0x11  capture=MASKED(抓屏里看不到窗口)  first_pixel=0x202020
+--- 结束，销毁窗口 ---

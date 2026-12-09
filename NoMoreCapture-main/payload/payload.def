@@ -1,0 +1,4 @@
+LIBRARY payload
+EXPORTS
+    JybMaintain
+    JybApply

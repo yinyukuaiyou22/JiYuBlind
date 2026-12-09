@@ -1,0 +1,34 @@
+﻿// payload.rc —— 注入载荷 DLL 的版本资源。
+// 杀软/EDR 对无公司名、无版本信息的“裸 DLL”评分更高；这里补齐元数据，
+// 签名脚本（sign.ps1）会在 DLL 复制成 .bin / 嵌入 exe 之前给它签名。
+
+#include <winres.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x2L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName", "JiYuBlind"
+            VALUE "FileDescription", "JiYuBlind payload DLL"
+            VALUE "FileVersion", "1.1.0.0"
+            VALUE "InternalName", "payload"
+            VALUE "LegalCopyright", "Copyright (C) 2026 JiYuBlind"
+            VALUE "OriginalFilename", "payload.dll"
+            VALUE "ProductName", "JiYuBlind"
+            VALUE "ProductVersion", "1.1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

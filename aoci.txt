@@ -1,0 +1,7 @@
+#AOCI-ROOT-MANIFEST: 1
+#Format-Version: cognition-volumes/v1
+#Locale: zh-CN
+#Project: JiYuBlind 是一个纯 C 的 Windows 防截屏/防录屏工具：按窗口或全局注入显示亲和性，让受保护窗口在截图与录屏中被剔除或替换，同时不影响本机显示。
+#Global-Invariants: 受保护窗口的亲和性只能由目标进程内的注入载荷设置；宿主不得在 UI 线程做阻塞注入；explorer、dwm、cmd、conhost 永不注入；窗口销毁重建后必须由载荷守护与宿主对账自动补回；替身窗口禁止置顶。
+#Volume: id=meta kind=meta path=aoci.meta.txt format=meta-v1 depends=- state=enabled
+#Volume: id=code kind=code path=aoci.code.txt format=object-fras-v2 depends=meta state=enabled

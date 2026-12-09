@@ -1,0 +1,32 @@
+# DSH 本地记忆库（误删不可恢复，勿提交）
+.dsh-meow/
+
+# 构建产物
+[Bb]in/
+[Oo]bj/
+*.user
+*.aps
+*.sdf
+.vs/
+Debug/
+Release/
+x64/
+x86/
+*.exe
+*.pdb
+*.ilk
+*.obj
+
+# 本地发布副本 / 设备备份 / 发布包（不提交）
+.publish/
+.device-backup/
+dist/
+
+# 反制录屏工程：payload 构建产物与探针
+NoMoreCapture-main/payload_out/
+NoMoreCapture-main/NoMoreCapture/payload32.bin
+NoMoreCapture-main/NoMoreCapture/payload64.bin
+.probe/
+_diag_x86/
+_x86fix_out/
+*.log
