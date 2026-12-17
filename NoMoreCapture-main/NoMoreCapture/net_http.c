@@ -48,6 +48,8 @@ bool jyb_http_request(const wchar_t* method,
     URL_COMPONENTS uc;
     wchar_t host[256] = { 0 };
     wchar_t path[1024] = { 0 };
+    wchar_t extra[1024] = { 0 };
+    wchar_t target[2048] = { 0 };
     HINTERNET session = NULL;
     HINTERNET conn = NULL;
     HINTERNET req = NULL;
@@ -73,6 +75,8 @@ bool jyb_http_request(const wchar_t* method,
     uc.dwHostNameLength = (DWORD)(sizeof(host) / sizeof(host[0])) - 1;
     uc.lpszUrlPath = path;
     uc.dwUrlPathLength = (DWORD)(sizeof(path) / sizeof(path[0])) - 1;
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = (DWORD)(sizeof(extra) / sizeof(extra[0])) - 1;
     if (!WinHttpCrackUrl(url, 0, 0, &uc)) {
         err = GetLastError();
         goto done;
@@ -81,6 +85,21 @@ bool jyb_http_request(const wchar_t* method,
         !(uc.nScheme == INTERNET_SCHEME_HTTP && jyb_is_local_host(host))) {
         err = ERROR_ACCESS_DENIED;   /* 生产只允许 HTTPS */
         goto done;
+    }
+    if (path[0] != L'\0' && extra[0] != L'\0') {
+        if (FAILED(StringCchPrintfW(target, sizeof(target) / sizeof(target[0]), L"%s%s", path, extra))) {
+            err = ERROR_INSUFFICIENT_BUFFER;
+            goto done;
+        }
+    }
+    else if (path[0] != L'\0') {
+        StringCchCopyW(target, sizeof(target) / sizeof(target[0]), path);
+    }
+    else if (extra[0] != L'\0') {
+        StringCchPrintfW(target, sizeof(target) / sizeof(target[0]), L"/%s", extra);
+    }
+    else {
+        StringCchCopyW(target, sizeof(target) / sizeof(target[0]), L"/");
     }
 
     session = WinHttpOpen(L"JiYuBlind/" JYB_VERSION_WSTR, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
@@ -92,7 +111,7 @@ bool jyb_http_request(const wchar_t* method,
     if (conn == NULL) { err = GetLastError(); goto done; }
 
     req = WinHttpOpenRequest(conn, method,
-                             path[0] != L'\0' ? path : L"/",
+                             target,
                              NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
                              (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0);
     if (req == NULL) { err = GetLastError(); goto done; }
@@ -132,9 +151,11 @@ bool jyb_http_request(const wchar_t* method,
             err = ERROR_MORE_DATA;
             goto done;
         }
-        if (buf_len + avail + 1 > buf_len + avail) { err = ERROR_OUTOFMEMORY; goto done; }
         {
-            char* nb = (char*)HeapReAlloc(GetProcessHeap(), 0, buf, (SIZE_T)buf_len + avail + 1);
+            SIZE_T new_size = (SIZE_T)buf_len + avail + 1;
+            char* nb = buf == NULL
+                ? (char*)HeapAlloc(GetProcessHeap(), 0, new_size)
+                : (char*)HeapReAlloc(GetProcessHeap(), 0, buf, new_size);
             if (nb == NULL) { err = ERROR_OUTOFMEMORY; goto done; }
             buf = nb;
         }

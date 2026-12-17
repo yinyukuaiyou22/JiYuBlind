@@ -4,6 +4,16 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.1] - 2026-12-17
+
+### 修复
+
+- **控制面板布局**：移除像素坐标动态控件与固定 `SetWindowPos` 压窄逻辑，新增状态/保险/更新/诊断控件改写在 `.rc` 控件模板中（按 DLU 布局并加高对话框），修复窗口变窄、控件被裁切点不到的问题。
+- **检查更新/诊断包上传误报网络错误**：修复 `net_http.c` 首次读取响应体对 `NULL` 调用 `HeapReAlloc` 的错误；显式解析并拼接 URL query/extra info；修复 `diag.c` 日志行收集的同类 `HeapReAlloc(NULL)` 问题；修复清单 JSON 中文/UTF-8 字段被重复编码导致公告乱码的问题。
+- **全局模式白块/异常窗口**：全局枚举过滤 cloaked/最小化/tool/UWP/Shell 窗口；扩充不安全进程黑名单（ShellExperienceHost、StartMenuExperienceHost、SearchHost、TextInputHost、ApplicationFrameHost、SystemSettings、ctfmon、TabTip 等）；替身画面不再给系统/自身/面板窗口建替身，快照后恢复面板可见性；修正 decoy 初始化晚于 guard 初始化。
+- **线程与提醒**：所有托盘/面板状态更新强制回到主线程；`SetThreadExecutionState` 仅主线程调用；`guard.degraded` 气泡全局节流为最多 5 分钟一次；更新错误提示区分网络/服务错误与内部错误（附错误码）。
+- 版本号升至 1.2.1（宿主/载荷资源与 UA）；1.2.0 因更新检查 bug 无法自动升级到 1.2.1，需要人工覆盖一次 exe，之后自动更新恢复。
+
 ## [1.2.0] - 2026-12-17
 
 ### 新增 —— 保护保险、提醒与热更新

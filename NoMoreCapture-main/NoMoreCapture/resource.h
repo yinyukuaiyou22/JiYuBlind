@@ -65,6 +65,7 @@
 #define IDC_DIAG_INTERVAL               1044
 #define IDC_CHECK_UPDATE                1045
 #define IDC_VERSION_TEXT                1046
+#define IDC_DIAG_UPLOAD_NOW             1047
 #define ID_SHOW_MAIN_WINDOW             40021
 #define ID_LILITHTRAY_40022             40022
 #define ID_LILITHTRAY_40023             40023

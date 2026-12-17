@@ -82,6 +82,11 @@ void notify_set_notice_text(const wchar_t* text) {
 
 void notify_refresh_status(struct context* ctx) {
     if (ctx == NULL) return;
+    if (ctx->window_hwnd != NULL &&
+        GetWindowThreadProcessId(ctx->window_hwnd, NULL) != GetCurrentThreadId()) {
+        PostMessageW(ctx->window_hwnd, WM_JYB_STATUS, 0, 0);
+        return;
+    }
     struct guard_status_snapshot st;
     ZeroMemory(&st, sizeof(st));
     guard_get_status(ctx, &st);

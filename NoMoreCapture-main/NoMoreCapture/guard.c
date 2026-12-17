@@ -18,6 +18,8 @@
 #include "notify.h"
 #include "safety.h"
 #include "telemetry.h"
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 
 enum {
     g_f_a = 0, // 捕获
@@ -51,7 +53,12 @@ static bool guard_is_system_window(struct context* ptr_ctx, HWND hwnd) {
     return wcscmp(cls, L"Progman") == 0 ||
            wcscmp(cls, L"WorkerW") == 0 ||
            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+           wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+           wcscmp(cls, L"ForegroundStaging") == 0 ||
+           wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           wcscmp(cls, L"ApplicationFrameWindow") == 0 ||
+           wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
+           wcscmp(cls, L"MultitaskingViewFrame") == 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -108,14 +115,20 @@ static void guard_run_pending(struct context* ptr_ctx) {
                           err == 8 ? "wda_error_8" : "affinity_failed",
                           (long)job.pid, (long)job.want, (long)err);
                 if (err == 8) {
-                    wchar_t wimg[64] = { 0 };
-                    MultiByteToWideChar(CP_UTF8, 0, img, -1, wimg,
-                                        (int)(sizeof(wimg) / sizeof(wimg[0])) - 1);
-                    wchar_t msg[256];
-                    StringCchPrintfW(msg, sizeof(msg) / sizeof(msg[0]),
-                        L"窗口无法防录屏：%ls（分层窗口，错误 8）",
-                        wimg[0] ? wimg : L"未知程序");
-                    notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护降级", msg, NIIF_WARNING);
+                    static DWORD last_degraded_balloon = 0;
+                    DWORD now_tick = GetTickCount();
+                    if (last_degraded_balloon == 0 ||
+                        (DWORD)(now_tick - last_degraded_balloon) >= 300000) {
+                        wchar_t wimg[64] = { 0 };
+                        last_degraded_balloon = now_tick;
+                        MultiByteToWideChar(CP_UTF8, 0, img, -1, wimg,
+                                            (int)(sizeof(wimg) / sizeof(wimg[0])) - 1);
+                        wchar_t msg[256];
+                        StringCchPrintfW(msg, sizeof(msg) / sizeof(msg[0]),
+                            L"有窗口无法防录屏：%ls（分层窗口，错误 8）；详情见控制面板状态",
+                            wimg[0] ? wimg : L"未知程序");
+                        notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护降级", msg, NIIF_WARNING);
+                    }
                 }
                 notify_refresh_status_async(ptr_ctx);
             }
@@ -370,12 +383,15 @@ struct guard_walk_ctx {
 static BOOL CALLBACK guard_global_enum(HWND hwnd, LPARAM lparam) {
     struct guard_walk_ctx* w = (struct guard_walk_ctx*)lparam;
     DWORD pid = 0;
+    DWORD cloak = 0;
 
-    if (!IsWindowVisible(hwnd)) return TRUE;
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) return TRUE;
     if (guard_is_system_window(w->ptr_ctx, hwnd)) return TRUE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloak, sizeof(cloak))) && cloak != 0) return TRUE;
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid == 0) return TRUE;
-    if (is_unsafe_process_pid(pid)) return TRUE;    /* explorer / dwm / cmd / conhost 绝不碰 */
+    if (is_unsafe_process_pid(pid)) return TRUE;    /* explorer / dwm / shell / UWP / IME 等绝不碰 */
     guard_request_pid(w->ptr_ctx, pid, hwnd, w->want, false);
     return TRUE;
 }
@@ -484,9 +500,18 @@ void guard_tick(struct context* ptr_ctx) {
         tel_event(failc > 0 ? TEL_LVL_WARN : TEL_LVL_INFO, "guard.summary", "",
                   failc > 0 ? "some processes not protected" : "all protected",
                   active, okc, failc);
-        notify_refresh_status(ptr_ctx);
+        if (ptr_ctx->window_hwnd != NULL &&
+            GetWindowThreadProcessId(ptr_ctx->window_hwnd, NULL) == GetCurrentThreadId()) {
+            notify_refresh_status(ptr_ctx);
+        }
+        else {
+            notify_refresh_status_async(ptr_ctx);
+        }
     }
-    safety_update_power(ptr_ctx);
+    if (ptr_ctx->window_hwnd == NULL ||
+        GetWindowThreadProcessId(ptr_ctx->window_hwnd, NULL) == GetCurrentThreadId()) {
+        safety_update_power(ptr_ctx);
+    }
 }
 
 static void CALLBACK guard_timer_proc(HWND hwnd, UINT msg, UINT_PTR id, DWORD tick) {

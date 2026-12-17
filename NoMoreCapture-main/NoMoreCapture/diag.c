@@ -85,7 +85,9 @@ static bool append_buf(char** buf, DWORD* len, DWORD* cap, const char* data, DWO
             ncap *= 2;
         }
         if (*len + n > ncap) return false;
-        char* nb = (char*)HeapReAlloc(GetProcessHeap(), 0, *buf, ncap);
+        char* nb = *buf == NULL
+            ? (char*)HeapAlloc(GetProcessHeap(), 0, ncap)
+            : (char*)HeapReAlloc(GetProcessHeap(), 0, *buf, ncap);
         if (nb == NULL) return false;
         *buf = nb;
         *cap = ncap;
@@ -298,7 +300,7 @@ static bool diag_upload_now(struct context* ctx, bool manual) {
         tel_event(TEL_LVL_INFO, "diag.upload", "", msg, (long)body_len, (long)lines, (long)resp.status);
         wchar_t text[160];
         StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
-                         L"已上传诊断包 %lu KB（%lu 行）", (unsigned long)(body_len / 1024), (unsigned long)lines);
+                         L"已上传诊断包 %lu KB（%lu 行）", (unsigned long)((body_len + 1023) / 1024), (unsigned long)lines);
         notify_set_diag_text(text);
     }
     else {

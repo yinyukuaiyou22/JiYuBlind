@@ -428,7 +428,23 @@ bool is_unsafe_process_pid(DWORD pid) {
             _wcsicmp(exe_name, L"svchost.exe") == 0 ||
             _wcsicmp(exe_name, L"System") == 0 ||
             _wcsicmp(exe_name, L"Registry") == 0 ||
-            _wcsicmp(exe_name, L"MemCompression") == 0) {
+            _wcsicmp(exe_name, L"MemCompression") == 0 ||
+            _wcsicmp(exe_name, L"ShellExperienceHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"StartMenuExperienceHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"SearchApp.exe") == 0 ||
+            _wcsicmp(exe_name, L"SearchHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"TextInputHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"ApplicationFrameHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"LockApp.exe") == 0 ||
+            _wcsicmp(exe_name, L"SystemSettings.exe") == 0 ||
+            _wcsicmp(exe_name, L"sihost.exe") == 0 ||
+            _wcsicmp(exe_name, L"ShellHost.exe") == 0 ||
+            _wcsicmp(exe_name, L"dllhost.exe") == 0 ||
+            _wcsicmp(exe_name, L"RuntimeBroker.exe") == 0 ||
+            _wcsicmp(exe_name, L"taskhostw.exe") == 0 ||
+            _wcsicmp(exe_name, L"ctfmon.exe") == 0 ||
+            _wcsicmp(exe_name, L"TabTip.exe") == 0 ||
+            _wcsicmp(exe_name, L"ScreenClippingHost.exe") == 0) {
             is_unsafe = true;
         }
     }

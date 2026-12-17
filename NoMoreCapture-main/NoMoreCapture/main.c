@@ -101,13 +101,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     }
     notify_init(&ctx);
 
-    // 替身画面模块：窗口在这里建好但不显示；Mode=1 时立刻开启（会先抓一张桌面快照）
-    if (decoy_init(&ctx)) {
-        if (ctx.decoy.mode == 1) {
-            decoy_enable(&ctx, true);
-        }
-    }
-
     // trick:SetWindowDisplay内部实现会检查有没有LAYERED 这样绕过去 且时机可能很重要
     LONG_PTR curr_ex_style = GetWindowLongPtr(ctx.window_hwnd, GWL_EXSTYLE);
     SetWindowLongPtr(ctx.window_hwnd, GWL_EXSTYLE, curr_ex_style & ~WS_EX_LAYERED);
@@ -149,6 +142,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
             guard_restore_saved(&ctx);
         }
     } // 为了给钩子
+
+    // 替身画面模块：放在 guard_init/恢复之后，Mode=1 时 decoy 读取 guard 白名单才安全
+    if (decoy_init(&ctx)) {
+        if (ctx.decoy.mode == 1) {
+            decoy_enable(&ctx, true);
+        }
+    }
+
     // 注册 WinEvent 钩子：全局模式下自动保护之后新创建/显示的窗口
     ctx.win_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, NULL, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     ctx.hdc = CreateCompatibleDC(NULL);

@@ -127,42 +127,6 @@ DWORD WINAPI apply_inject_worker_thread(LPVOID lpParam) {
 	return 0;
 }
 
-/* 动态创建新版面板控件，避免改 UTF-16 .rc 的布局细节；面板加高到 375 */
-static void create_extra_controls(HWND hwnd, struct context* ctx) {
-	HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
-	struct ctl {
-		DWORD ex; const wchar_t* cls; const wchar_t* text; DWORD style;
-		int x, y, w, h; int id;
-	};
-	struct ctl ctls[] = {
-		{ 0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 14, 216, 302, 52, IDC_PROTECT_STATUS },
-		{ 0, L"BUTTON", L"开机自启动", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 14, 274, 140, 16, IDC_AUTOSTART },
-		{ 0, L"BUTTON", L"保护时防止睡眠/息屏", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 160, 274, 160, 16, IDC_PREVENT_SLEEP },
-		{ 0, L"BUTTON", L"启动时恢复上次保护", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 14, 294, 180, 16, IDC_AUTO_RESTORE },
-		{ 0, L"STATIC", L"版本 v" JYB_VERSION_WSTR, WS_CHILD | WS_VISIBLE | SS_LEFT, 206, 295, 112, 16, IDC_VERSION_TEXT },
-		{ 0, L"STATIC", L"自动上传诊断包间隔(分钟，0=关闭):", WS_CHILD | WS_VISIBLE | SS_LEFT, 14, 318, 205, 16, 0 },
-		{ 0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 224, 315, 50, 19, IDC_DIAG_INTERVAL },
-		{ 0, L"BUTTON", L"检查更新", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14, 342, 100, 22, IDC_CHECK_UPDATE },
-		{ 0, L"BUTTON", L"立即上传诊断包", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 342, 120, 22, ID_DIAG_UPLOAD_NOW },
-	};
-	SetWindowPos(hwnd, NULL, 0, 0, 330, 374, SWP_NOMOVE | SWP_NOZORDER);
-	for (int i = 0; i < (int)(sizeof(ctls) / sizeof(ctls[0])); i++) {
-		HWND h = CreateWindowExW(ctls[i].ex, ctls[i].cls, ctls[i].text, ctls[i].style,
-			ctls[i].x, ctls[i].y, ctls[i].w, ctls[i].h,
-			hwnd, ctls[i].id ? (HMENU)(INT_PTR)ctls[i].id : NULL,
-			GetModuleHandleW(NULL), NULL);
-		if (h != NULL && font != NULL) {
-			SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
-		}
-	}
-	if (ctx != NULL) {
-		CheckDlgButton(hwnd, IDC_AUTOSTART, ctx->autostart ? BST_CHECKED : BST_UNCHECKED);
-		CheckDlgButton(hwnd, IDC_PREVENT_SLEEP, ctx->prevent_sleep ? BST_CHECKED : BST_UNCHECKED);
-		CheckDlgButton(hwnd, IDC_AUTO_RESTORE, ctx->auto_restore ? BST_CHECKED : BST_UNCHECKED);
-		SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)ctx->diag_interval_min, FALSE);
-	}
-}
-
 INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 	switch (umsg) {
 	case WM_INITDIALOG: {
@@ -200,7 +164,11 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			SendDlgItemMessageW(hwnd, IDC_FIND_BOX, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.pending_ico);
 			SetWindowLongPtrW(picture_box_handle, GWLP_USERDATA, (LONG_PTR)ptr_ctx);
 			ptr_ctx->panel_ctx.prev_picture_box_proc = (WNDPROC)SetWindowLongPtr(picture_box_handle, GWLP_WNDPROC, (LONG_PTR)pic_subclass_proc);
-			create_extra_controls(hwnd, ptr_ctx);
+			CheckDlgButton(hwnd, IDC_AUTOSTART, ptr_ctx->autostart ? BST_CHECKED : BST_UNCHECKED);
+			CheckDlgButton(hwnd, IDC_PREVENT_SLEEP, ptr_ctx->prevent_sleep ? BST_CHECKED : BST_UNCHECKED);
+			CheckDlgButton(hwnd, IDC_AUTO_RESTORE, ptr_ctx->auto_restore ? BST_CHECKED : BST_UNCHECKED);
+			SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)ptr_ctx->diag_interval_min, FALSE);
+			SetDlgItemTextW(hwnd, IDC_VERSION_TEXT, L"版本 v" JYB_VERSION_WSTR);
 		}
 		return (INT_PTR)TRUE;
 		break;
@@ -439,7 +407,7 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			}
 			break;
 		}
-		case ID_DIAG_UPLOAD_NOW: {
+		case IDC_DIAG_UPLOAD_NOW: {
 			if (ptr_ctx != NULL) {
 				diag_trigger_now(ptr_ctx);
 				notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在上传诊断包…", NIIF_INFO);

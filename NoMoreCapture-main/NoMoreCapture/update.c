@@ -338,7 +338,10 @@ static bool json_get_string(const char* body, const char* key, char* out, int ca
             }
         }
         else {
-            cp = (unsigned char)*p++;
+            /* 非转义内容按原始 UTF-8 字节直接拷贝，避免把 UTF-8 字节再次编码成 U+00XX */
+            if (o + 1 >= cap) return false;
+            out[o++] = *p++;
+            continue;
         }
         if (cp < 0x80) {
             if (o + 1 >= cap) return false;
@@ -675,7 +678,7 @@ void update_after_tel_init(struct context* ctx) {
             StringCchPrintfA(msg, sizeof(msg), "apply failed: %s", reason8);
             tel_event(TEL_LVL_WARN, "update.apply_fail", "", msg, 0, 0, 0);
             StringCchPrintfW(g_startup_balloon, sizeof(g_startup_balloon) / sizeof(g_startup_balloon[0]),
-                             L"上次自动更新到 v%hs 失败，当前仍运行旧版本（%ls）", ver8, reason);
+                             L"上次自动更新到 v%s 失败，当前仍运行旧版本（%ls）", version, reason);
             g_startup_balloon_flags = NIIF_WARNING;
             WritePrivateProfileStringW(L"update", L"reported", L"1", p);
         }
@@ -693,7 +696,7 @@ void update_after_tel_init(struct context* ctx) {
             g_startup_applied = true;
             if (g_startup_balloon[0] == L'\0') {
                 StringCchPrintfW(g_startup_balloon, sizeof(g_startup_balloon) / sizeof(g_startup_balloon[0]),
-                                 L"已自动更新到 v%hs（之前 %hs）", ver8, old8[0] ? old8 : "旧版本");
+                                 L"已自动更新到 v%s（之前 %ls）", version, old_version[0] ? old_version : L"旧版本");
                 g_startup_balloon_flags = NIIF_INFO;
             }
         }
@@ -752,6 +755,9 @@ static void update_check_and_download(struct context* ctx, bool manual) {
     DWORD err = 0;
     char ver8[64], channel8[64], arch8[16], sha[80], notice8[300], notes8[300];
     wchar_t noticew[300];
+    wchar_t channelw[64] = { 0 };
+    wchar_t archw[16] = { 0 };
+    wchar_t versionw[32] = { 0 };
     const char* arch = (sizeof(void*) == 8) ? "x64" : "x86";
     char rel_channel[64] = { 0 };
     char rel_arch[16] = { 0 };
@@ -774,17 +780,28 @@ static void update_check_and_download(struct context* ctx, bool manual) {
         }
     }
 
+    utf8_to_wide(channel8, channelw, (int)(sizeof(channelw) / sizeof(channelw[0])));
+    utf8_to_wide(arch, archw, (int)(sizeof(archw) / sizeof(archw[0])));
     StringCchPrintfW(url, sizeof(url) / sizeof(url[0]),
-                     L"%s/update/check?channel=%hs&arch=%hs&version=%hs",
-                     base, channel8, arch, JYB_VERSION_STR);
+                     L"%s/update/check?channel=%s&arch=%s&version=%s",
+                     base, channelw, archw, JYB_VERSION_WSTR);
     StringCchPrintfW(headers, sizeof(headers) / sizeof(headers[0]),
                      L"X-JYB-Update-Key: %s\r\nAccept: application/json\r\n", key);
     ZeroMemory(&resp, sizeof(resp));
     if (!jyb_http_get(url, headers, 20000, UPDATE_MAX_MANIFEST, &resp, &err)) {
         char msg[96];
+        wchar_t text[128];
         StringCchPrintfA(msg, sizeof(msg), "request failed err=%lu", (unsigned long)err);
         tel_event(TEL_LVL_WARN, "update.check", "", msg, 0, 0, 0);
-        set_update_text(L"检查更新失败（网络错误）");
+        if (err == ERROR_OUTOFMEMORY || err == ERROR_NOT_ENOUGH_MEMORY) {
+            StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
+                             L"检查更新失败（内部错误 %lu）", (unsigned long)err);
+        }
+        else {
+            StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
+                             L"检查更新失败（网络/服务错误 %lu）", (unsigned long)err);
+        }
+        set_update_text(text);
         return;
     }
     if (resp.status == 204) {
@@ -808,7 +825,7 @@ static void update_check_and_download(struct context* ctx, bool manual) {
         return;
     }
 
-    ver8[0] = channel8[0] = arch8[0] = sha[0] = notice8[0] = notes8[0] = '\0';
+    ver8[0] = arch8[0] = sha[0] = notice8[0] = notes8[0] = '\0';
     rel_channel[0] = rel_arch[0] = rel_version[0] = '\0';
     if (!json_get_string(resp.body, "version", ver8, sizeof(ver8)) ||
         !json_get_string(resp.body, "channel", rel_channel, sizeof(rel_channel)) ||
@@ -823,13 +840,16 @@ static void update_check_and_download(struct context* ctx, bool manual) {
         !valid_ver_str(ver8)) {
         jyb_http_resp_free(&resp);
         tel_event(TEL_LVL_WARN, "update.verify_fail", "", "manifest channel/arch mismatch", 0, 0, 0);
+        set_update_text(L"更新清单通道/架构不匹配，已拒绝");
         return;
     }
+    utf8_to_wide(ver8, versionw, (int)(sizeof(versionw) / sizeof(versionw[0])));
     long long size_ll = 0;
     if (!json_get_i64(resp.body, "size", &size_ll) || size_ll <= 0 || size_ll > UPDATE_MAX_EXE ||
         strlen(sha) != 64) {
         jyb_http_resp_free(&resp);
         tel_event(TEL_LVL_WARN, "update.verify_fail", "", "manifest size/sha invalid", 0, 0, 0);
+        set_update_text(L"更新清单大小/哈希无效，已拒绝");
         return;
     }
     json_get_string(resp.body, "notice", notice8, sizeof(notice8));
@@ -846,14 +866,12 @@ static void update_check_and_download(struct context* ctx, bool manual) {
 
     {
         int cmp = cmp_ver(ver8, JYB_VERSION_STR);
-        wchar_t versionw[32];
-        utf8_to_wide(ver8, versionw, (int)(sizeof(versionw) / sizeof(versionw[0])));
         if (cmp <= 0) {
             char msg[96];
             StringCchPrintfA(msg, sizeof(msg), "up to date %s", JYB_VERSION_STR);
             tel_event(TEL_LVL_INFO, "update.check", "", msg, cmp == 0 ? 0 : -1, 0, 0);
             wchar_t text[128];
-            StringCchPrintfW(text, sizeof(text) / sizeof(text[0]), L"当前已是最新版本 v%hs", JYB_VERSION_STR);
+            StringCchPrintfW(text, sizeof(text) / sizeof(text[0]), L"当前已是最新版本 v" JYB_VERSION_WSTR);
             set_update_text(text);
             jyb_http_resp_free(&resp);
             return;
@@ -902,8 +920,8 @@ static void update_check_and_download(struct context* ctx, bool manual) {
                 DWORD derr = 0;
                 char got_sha[65];
                 StringCchPrintfW(dl_url, sizeof(dl_url) / sizeof(dl_url[0]),
-                                 L"%s/update/download?channel=%hs&arch=%hs&version=%hs",
-                                 base, channel8, arch, ver8);
+                                 L"%s/update/download?channel=%s&arch=%s&version=%s",
+                                 base, channelw, archw, versionw);
                 ZeroMemory(&dl, sizeof(dl));
                 tel_event(TEL_LVL_INFO, "update.download", "", "start download",
                           (long)size_ll, 0, 0);
@@ -933,7 +951,7 @@ static void update_check_and_download(struct context* ctx, bool manual) {
                     return;
                 }
                 StringCchPrintfW(exe_path, sizeof(exe_path) / sizeof(exe_path[0]),
-                                 L"%s\\JiYuBlind-%hs-%hs.exe", updates, ver8, arch);
+                                 L"%s\\JiYuBlind-%s-%s.exe", updates, versionw, archw);
                 if (!write_file_atomic(exe_path, dl.body, dl.body_len)) {
                     jyb_http_resp_free(&dl);
                     jyb_http_resp_free(&resp);
@@ -947,7 +965,6 @@ static void update_check_and_download(struct context* ctx, bool manual) {
                     wchar_t tmp_pending[MAX_PATH + 8];
                     wchar_t size_w[32];
                     wchar_t oldw[16];
-                    wchar_t archw[16];
                     wchar_t shaw[80];
                     StringCchPrintfW(tmp_pending, sizeof(tmp_pending) / sizeof(tmp_pending[0]),
                                      L"%s\\pending.tmp", updates);
@@ -955,7 +972,6 @@ static void update_check_and_download(struct context* ctx, bool manual) {
                     StringCchPrintfW(size_w, sizeof(size_w) / sizeof(size_w[0]), L"%lld", size_ll);
                     size_w[31] = L'\0';
                     utf8_to_wide(JYB_VERSION_STR, oldw, 16);
-                    utf8_to_wide(arch, archw, 16);
                     utf8_to_wide(sha, shaw, (int)(sizeof(shaw) / sizeof(shaw[0])));
                     WritePrivateProfileStringW(L"update", L"version", versionw, tmp_pending);
                     WritePrivateProfileStringW(L"update", L"channel", ctx->update_channel, tmp_pending);
@@ -973,7 +989,7 @@ static void update_check_and_download(struct context* ctx, bool manual) {
             {
                 wchar_t text[160];
                 StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
-                                 L"发现新版本 v%hs，已下载，将在下次启动自动更新", ver8);
+                                 L"发现新版本 v%s，已下载，将在下次启动自动更新", versionw);
                 set_update_text(text);
                 notify_balloon_async(ctx, L"JiYuBlind - 更新", text, NIIF_INFO);
             }

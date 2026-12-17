@@ -281,10 +281,16 @@ static int decoy_collect_targets(struct context* ptr_ctx, HWND* out, int cap) {
         while (h != NULL && n < cap) {
             DWORD cloak = 0;
             wchar_t cls[64];
-            if (h != ptr_ctx->window_hwnd && IsWindowVisible(h) && !IsIconic(h)) {
+            if (h != ptr_ctx->window_hwnd &&
+                h != ptr_ctx->panel_ctx.panel_hwnd &&
+                IsWindowVisible(h) && !IsIconic(h)) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(h, &pid);
                 GetClassNameW(h, cls, 64);
                 DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloak, sizeof(cloak));
-                if (cloak == 0 && !decoy_is_desktop_class(cls) && !decoy_is_own_window(ptr_ctx, h)) {
+                if (cloak == 0 && !decoy_is_desktop_class(cls) && !decoy_is_own_window(ptr_ctx, h) &&
+                    pid != 0 && pid != GetCurrentProcessId() && !is_unsafe_process_pid(pid) &&
+                    !(GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) {
                     out[n++] = h;
                 }
             }
@@ -373,6 +379,7 @@ bool decoy_snapshot_desktop(struct context* ptr_ctx) {
     HDC screen;
     HGDIOBJ old;
     BOOL hid_main = FALSE;
+    BOOL hid_panel = FALSE;
 
     if (!decoy_src_alloc(ptr_ctx)) return false;
 
@@ -380,12 +387,14 @@ bool decoy_snapshot_desktop(struct context* ptr_ctx) {
     if (IsWindowVisible(ptr_ctx->window_hwnd)) { ShowWindow(ptr_ctx->window_hwnd, SW_HIDE); hid_main = TRUE; }
     if (ptr_ctx->panel_ctx.panel_hwnd != NULL && IsWindowVisible(ptr_ctx->panel_ctx.panel_hwnd)) {
         ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_HIDE);
+        hid_panel = TRUE;
     }
     Sleep(60);
 
     screen = GetDC(NULL);
     if (screen == NULL) {
         if (hid_main) ShowWindow(ptr_ctx->window_hwnd, SW_SHOW);
+        if (hid_panel) ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_SHOW);
         return false;
     }
     old = SelectObject(d->src_dc, d->src_bmp);
@@ -394,6 +403,7 @@ bool decoy_snapshot_desktop(struct context* ptr_ctx) {
     ReleaseDC(NULL, screen);
 
     if (hid_main) ShowWindow(ptr_ctx->window_hwnd, SW_SHOW);
+    if (hid_panel) ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_SHOW);
     return true;
 }
 
