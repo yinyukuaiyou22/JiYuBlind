@@ -1,6 +1,11 @@
 #include "lilith_is_all_you_need.h"
 #include "decoy.h"
+#include "diag.h"
 #include "guard.h"
+#include "notify.h"
+#include "safety.h"
+#include "telemetry.h"
+#include "update.h"
 
 enum {
     f_a = 0, // 捕获
@@ -25,6 +30,9 @@ void clean_context(struct context* ptr_ctx) {
     }
     if (ptr_ctx->win_hook) UnhookWinEvent(ptr_ctx->win_hook);
     WTSUnRegisterSessionNotification(ptr_ctx->window_hwnd);
+    update_shutdown(ptr_ctx);
+    diag_shutdown(ptr_ctx);
+    safety_shutdown(ptr_ctx);
     /* 即使 guard worker 卡住没停下，也要先把老板键隐藏的窗口恢复出来。 */
     if (ptr_ctx->panel_ctx.is_boss_key_hidden) {
         int n = guard_count(ptr_ctx);
@@ -51,5 +59,8 @@ void clean_context(struct context* ptr_ctx) {
         UnregisterHotKey(ptr_ctx->window_hwnd, HOTKEY_ID);
     }
     Shell_NotifyIconW(NIM_DELETE, &ptr_ctx->tray_nid);
+    notify_shutdown();
+    /* 最后停诊断层：前面的恢复动作（撤销 WDA、恢复老板键窗口）也要留痕 */
+    tel_shutdown();
     stbi_image_free(ptr_ctx->img_pixels);
 }

@@ -16,6 +16,7 @@
 #include <string.h>
 #include <bcrypt.h>
 #pragma comment(lib, "bcrypt.lib")
+#include "telemetry.h"
 
 /* 来自 core_implement.c */
 ULONG_PTR get_target_proc_dll_base(HANDLE proc_handle, DWORD pid, const wchar_t* target_mod_name);
@@ -28,10 +29,20 @@ typedef struct jyb_args {
     DWORD     owner_pid;   /* 宿主 pid：载荷据此在宿主退出后自动收手 */
 } jyb_args;
 
-/* 诊断日志：JYB_INJECT_LOG=1 时把每一步写到 %TEMP%\jyb_inject_log.txt */
+static DWORD g_dll_last_err = 0;
+
+/* 诊断日志：失败步骤一律进结构化日志；JYB_INJECT_LOG=1 时额外写 %TEMP%\jyb_inject_log.txt */
 static void jyb_log(const wchar_t* step, BOOL ok, DWORD err) {
     wchar_t path[MAX_PATH] = { 0 };
     FILE* f;
+    if (!ok) {
+        if (err != 0) g_dll_last_err = err;
+        /* step 都是 ASCII 常量，转成 UTF-8 后直接作为 msg，宿主侧按 ev+msg 分组 */
+        char step_u8[64] = { 0 };
+        int n = WideCharToMultiByte(CP_UTF8, 0, step, -1, step_u8, (int)sizeof(step_u8), NULL, NULL);
+        if (n <= 0) step_u8[0] = '\0';
+        tel_event(TEL_LVL_WARN, "inject.fail", "", step_u8, (long)err, 0, 0);
+    }
     if (GetEnvironmentVariableW(L"JYB_INJECT_LOG", path, 8) == 0) return;
     GetTempPathW(MAX_PATH, path);
     StringCchCatW(path, MAX_PATH, L"jyb_inject_log.txt");
@@ -320,7 +331,7 @@ static DWORD export_rva_of_system_dll(const wchar_t* dll_path, const char* fn) {
 
 /* ---------------- 对外入口 ---------------- */
 
-bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, bool target_is_wow64) {
+bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, bool target_is_wow64, DWORD* out_err) {
     wchar_t dll_path[MAX_PATH] = { 0 };
     const BYTE* data;
     DWORD data_size = 0, export_rva;
@@ -342,7 +353,12 @@ bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affin
     bool ok = false;
     bool want64 = !target_is_wow64;
 
-    if (proc_handle == NULL || target_hwnd == NULL) return false;
+    g_dll_last_err = 0;
+    if (out_err) *out_err = 0;
+    if (proc_handle == NULL || target_hwnd == NULL) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
+        return false;
+    }
 
     /* 0) 载荷已经在这个进程里了？那就只调一次导出函数（对账定时器会频繁走到这里） */
     remote_base = find_remote_payload(proc_handle, !want64);
@@ -429,6 +445,10 @@ bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affin
         if (args_thread_done && GetExitCodeThread(thread, &exit_code)) {
             /* JybMaintain 成功返回 1；Win32 错误码（5/8/87 等）不是成功 */
             ok = (exit_code == 1);
+            if (!ok && exit_code != 0) g_dll_last_err = exit_code;
+        }
+        else if (!args_thread_done) {
+            g_dll_last_err = ERROR_TIMEOUT;
         }
         jyb_log(L"JybMaintain result", ok, exit_code);
         CloseHandle(thread);
@@ -448,6 +468,10 @@ cleanup:
     if (!ok && wrote_file && payload_temp && remote_base == NULL &&
         (!load_thread_started || load_thread_done)) {
         DeleteFileW(dll_path);
+    }
+    if (!ok && out_err) {
+        *out_err = g_dll_last_err != 0 ? g_dll_last_err : GetLastError();
+        if (*out_err == 0) *out_err = 0xE0000003u;
     }
     return ok;
 }

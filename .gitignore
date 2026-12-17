@@ -21,6 +21,8 @@ x86/
 .publish/
 .device-backup/
 dist/
+.release-keys/
+.release/
 
 # 反制录屏工程：payload 构建产物与探针
 NoMoreCapture-main/payload_out/

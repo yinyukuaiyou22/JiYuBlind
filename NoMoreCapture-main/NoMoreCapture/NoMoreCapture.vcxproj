@@ -120,6 +120,7 @@
       <PreprocessorDefinitions>_DEBUG;_WINDOWS;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ConformanceMode>true</ConformanceMode>
       <LanguageStandard>stdcpp20</LanguageStandard>
+      <LanguageStandard_C>stdc17</LanguageStandard_C>
       <AdditionalOptions>/utf-8 %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
@@ -158,25 +159,38 @@
     <ClCompile Include="core_implement.c" />
     <ClCompile Include="dbg.c" />
     <ClCompile Include="decoy.c" />
+    <ClCompile Include="diag.c" />
     <ClCompile Include="guard.c" />
     <ClCompile Include="init.c" />
     <ClCompile Include="inject_dll.c" />
     <ClCompile Include="main.c" />
     <ClCompile Include="main_window_proc.c" />
+    <ClCompile Include="net_http.c" />
+    <ClCompile Include="notify.c" />
+    <ClCompile Include="safety.c" />
     <ClCompile Include="stbi_imp.c" />
     <ClCompile Include="stbir_imp.c" />
+    <ClCompile Include="telemetry.c" />
     <ClCompile Include="tray.c" />
+    <ClCompile Include="update.c" />
     <ClCompile Include="utils.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="context.h" />
     <ClInclude Include="decoy.h" />
+    <ClInclude Include="diag.h" />
     <ClInclude Include="guard.h" />
     <ClInclude Include="inject_dep.h" />
     <ClInclude Include="lilith_is_all_you_need.h" />
+    <ClInclude Include="net_http.h" />
+    <ClInclude Include="notify.h" />
     <ClInclude Include="resource.h" />
+    <ClInclude Include="safety.h" />
     <ClInclude Include="stb_image.h" />
     <ClInclude Include="stb_image_resize2.h" />
+    <ClInclude Include="telemetry.h" />
+    <ClInclude Include="update.h" />
+    <ClInclude Include="update_keys.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="NoMoreCapture.rc" />
@@ -201,9 +215,9 @@
   <Target Name="BuildInjectedPayloads" BeforeTargets="PrepareForBuild">
     <!-- 自动编译注入载荷：x86 + x64 两份 DLL，然后复制成本项目目录下的 .bin 供 RC 嵌入 -->
     <MSBuild Projects="$(ProjectDir)..\payload\payload.vcxproj" Targets="Build"
-             Properties="Configuration=Release;Platform=Win32" />
+             Properties="Configuration=Release;Platform=Win32;PlatformToolset=$(PlatformToolset)" />
     <MSBuild Projects="$(ProjectDir)..\payload\payload.vcxproj" Targets="Build"
-             Properties="Configuration=Release;Platform=x64" />
+             Properties="Configuration=Release;Platform=x64;PlatformToolset=$(PlatformToolset)" />
     <Copy SourceFiles="$(ProjectDir)..\payload_out\Win32\payload32.dll"
           DestinationFiles="$(ProjectDir)payload32.bin" SkipUnchangedFiles="true" />
     <Copy SourceFiles="$(ProjectDir)..\payload_out\x64\payload64.dll"

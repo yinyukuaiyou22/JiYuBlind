@@ -53,6 +53,18 @@
 #define ID_LILITHTRAY_40018             40018
 #define ID_Menu40019                    40019
 #define ID_TRAY_EXIT                    40020
+/* 诊断：托盘/主窗口右键菜单追加项（不改 .rc，运行时 AppendMenu） */
+#define ID_DIAG_EXPORT                  40028
+#define ID_DIAG_OPEN_LOG                40029
+#define ID_DIAG_UPLOAD_NOW              40030
+#define ID_CHECK_UPDATE_NOW             40031
+#define IDC_PROTECT_STATUS              1040
+#define IDC_AUTOSTART                   1041
+#define IDC_PREVENT_SLEEP               1042
+#define IDC_AUTO_RESTORE                1043
+#define IDC_DIAG_INTERVAL               1044
+#define IDC_CHECK_UPDATE                1045
+#define IDC_VERSION_TEXT                1046
 #define ID_SHOW_MAIN_WINDOW             40021
 #define ID_LILITHTRAY_40022             40022
 #define ID_LILITHTRAY_40023             40023

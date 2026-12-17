@@ -1,5 +1,10 @@
 #include "lilith_is_all_you_need.h"
+#include "diag.h"
 #include "guard.h"
+#include "notify.h"
+#include "safety.h"
+#include "telemetry.h"
+#include "update.h"
 
 //int bitwise 说明如下
 //至少16位，msvc下32位
@@ -104,6 +109,7 @@ DWORD WINAPI apply_inject_worker_thread(LPVOID lpParam) {
 	/* 记账交给 guard：白名单按进程存，之后新窗口/进程重启都由它自动重绑 */
 	guard_clear_entries(task->main_ctx);
 	if (task->is_global_mode) {
+		guard_sync_saved_entries(task->main_ctx, true);
 		guard_arm(task->main_ctx, true);
 	}
 	else {
@@ -112,12 +118,49 @@ DWORD WINAPI apply_inject_worker_thread(LPVOID lpParam) {
 				guard_add_entry(task->main_ctx, task->hwnd_to_add[i]);
 			}
 		}
+		guard_sync_saved_entries(task->main_ctx, false);
 		guard_arm(task->main_ctx, true);
 	}
 	guard_flush(task->main_ctx, 20000);   /* 首轮下发做完再放开按钮 */
 	PostMessageW(task->main_ctx->panel_ctx.panel_hwnd, WM_INJECT_FINISHED, 0, 0);
 	free(task);
 	return 0;
+}
+
+/* 动态创建新版面板控件，避免改 UTF-16 .rc 的布局细节；面板加高到 375 */
+static void create_extra_controls(HWND hwnd, struct context* ctx) {
+	HFONT font = (HFONT)SendMessageW(hwnd, WM_GETFONT, 0, 0);
+	struct ctl {
+		DWORD ex; const wchar_t* cls; const wchar_t* text; DWORD style;
+		int x, y, w, h; int id;
+	};
+	struct ctl ctls[] = {
+		{ 0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 14, 216, 302, 52, IDC_PROTECT_STATUS },
+		{ 0, L"BUTTON", L"开机自启动", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 14, 274, 140, 16, IDC_AUTOSTART },
+		{ 0, L"BUTTON", L"保护时防止睡眠/息屏", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 160, 274, 160, 16, IDC_PREVENT_SLEEP },
+		{ 0, L"BUTTON", L"启动时恢复上次保护", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 14, 294, 180, 16, IDC_AUTO_RESTORE },
+		{ 0, L"STATIC", L"版本 v" JYB_VERSION_WSTR, WS_CHILD | WS_VISIBLE | SS_LEFT, 206, 295, 112, 16, IDC_VERSION_TEXT },
+		{ 0, L"STATIC", L"自动上传诊断包间隔(分钟，0=关闭):", WS_CHILD | WS_VISIBLE | SS_LEFT, 14, 318, 205, 16, 0 },
+		{ 0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 224, 315, 50, 19, IDC_DIAG_INTERVAL },
+		{ 0, L"BUTTON", L"检查更新", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 14, 342, 100, 22, IDC_CHECK_UPDATE },
+		{ 0, L"BUTTON", L"立即上传诊断包", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 120, 342, 120, 22, ID_DIAG_UPLOAD_NOW },
+	};
+	SetWindowPos(hwnd, NULL, 0, 0, 330, 374, SWP_NOMOVE | SWP_NOZORDER);
+	for (int i = 0; i < (int)(sizeof(ctls) / sizeof(ctls[0])); i++) {
+		HWND h = CreateWindowExW(ctls[i].ex, ctls[i].cls, ctls[i].text, ctls[i].style,
+			ctls[i].x, ctls[i].y, ctls[i].w, ctls[i].h,
+			hwnd, ctls[i].id ? (HMENU)(INT_PTR)ctls[i].id : NULL,
+			GetModuleHandleW(NULL), NULL);
+		if (h != NULL && font != NULL) {
+			SendMessageW(h, WM_SETFONT, (WPARAM)font, TRUE);
+		}
+	}
+	if (ctx != NULL) {
+		CheckDlgButton(hwnd, IDC_AUTOSTART, ctx->autostart ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(hwnd, IDC_PREVENT_SLEEP, ctx->prevent_sleep ? BST_CHECKED : BST_UNCHECKED);
+		CheckDlgButton(hwnd, IDC_AUTO_RESTORE, ctx->auto_restore ? BST_CHECKED : BST_UNCHECKED);
+		SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)ctx->diag_interval_min, FALSE);
+	}
 }
 
 INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
@@ -157,6 +200,7 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			SendDlgItemMessageW(hwnd, IDC_FIND_BOX, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.pending_ico);
 			SetWindowLongPtrW(picture_box_handle, GWLP_USERDATA, (LONG_PTR)ptr_ctx);
 			ptr_ctx->panel_ctx.prev_picture_box_proc = (WNDPROC)SetWindowLongPtr(picture_box_handle, GWLP_WNDPROC, (LONG_PTR)pic_subclass_proc);
+			create_extra_controls(hwnd, ptr_ctx);
 		}
 		return (INT_PTR)TRUE;
 		break;
@@ -295,9 +339,25 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			else {
 				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_h);
 			}
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_h) == 1) {
-				config_save(ptr_ctx); // 立即保存配置
+
+			/* 新版保险/提醒设置（动态控件） */
+			ptr_ctx->autostart = IsDlgButtonChecked(hwnd, IDC_AUTOSTART) == BST_CHECKED ? 1 : 0;
+			ptr_ctx->prevent_sleep = IsDlgButtonChecked(hwnd, IDC_PREVENT_SLEEP) == BST_CHECKED ? 1 : 0;
+			ptr_ctx->auto_restore = IsDlgButtonChecked(hwnd, IDC_AUTO_RESTORE) == BST_CHECKED ? 1 : 0;
+			{
+				BOOL translated_diag = FALSE;
+				int diag_min = (int)GetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, &translated_diag, FALSE);
+				if (!translated_diag) diag_min = 120;
+				if (diag_min < 0) diag_min = 0;
+				if (diag_min > 0 && diag_min < 5) diag_min = 5;
+				if (diag_min > 1440) diag_min = 1440;
+				ptr_ctx->diag_interval_min = diag_min;
+				SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)diag_min, FALSE);
 			}
+			safety_autostart_apply(ptr_ctx, ptr_ctx->autostart != 0);
+			safety_update_power(ptr_ctx);
+			diag_reschedule(ptr_ctx);
+			config_save(ptr_ctx); // 新设置立即持久化（含旧保存开关语义）
 			HWND dlg_hwnd = ptr_ctx->panel_ctx.panel_hwnd;
 			HWND list_box_handle = GetDlgItem(dlg_hwnd, IDC_WHITELIST_LIST);
 			if (list_box_handle == NULL) {
@@ -307,6 +367,13 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			if (cnt_elems > 128) {
 				MessageBoxW(hwnd, L"超过了白名单最大上限（128)", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
 				return (INT_PTR)FALSE;
+			}
+			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0 && cnt_elems == 0) {
+				if (MessageBoxW(hwnd,
+					L"当前是白名单模式但白名单为空。\n应用后不会保护任何窗口，确定继续吗？",
+					L"JiYuBlind - 确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SYSTEMMODAL) != IDYES) {
+					return (INT_PTR)FALSE;
+				}
 			}
 
 			// 动态分配任务结构体（防止线程跑的时候栈内存失效）
@@ -365,6 +432,20 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 			}
 			break;
 		}
+		case IDC_CHECK_UPDATE: {
+			if (ptr_ctx != NULL) {
+				update_trigger_check(ptr_ctx);
+				notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在检查更新…", NIIF_INFO);
+			}
+			break;
+		}
+		case ID_DIAG_UPLOAD_NOW: {
+			if (ptr_ctx != NULL) {
+				diag_trigger_now(ptr_ctx);
+				notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在上传诊断包…", NIIF_INFO);
+			}
+			break;
+		}
 		case IDC_BG_CHOOSE: {
 			OPENFILENAMEW ofn = { 0 };
 			wchar_t file[MAX_PATH] = { 0 };
@@ -419,6 +500,12 @@ INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
 		EnableWindow(GetDlgItem(hwnd, IDC_APPLY_CHANGE), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_ADD_MANUAL), TRUE);
 		EnableWindow(GetDlgItem(hwnd, IDC_REMOVE_MANUAL), TRUE);
+		{
+			struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+			if (ptr_ctx != NULL) {
+				notify_refresh_status_async(ptr_ctx);
+			}
+		}
 		return (INT_PTR)TRUE;
 	}
 	case WM_CLOSE: {

@@ -4,6 +4,51 @@
 
 格式基于 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
+## [1.2.0] - 2026-12-17
+
+### 新增 —— 保护保险、提醒与热更新
+
+- **单实例 + 开机自启**：`Local\JiYuBlind.Host` 互斥量防重复实例；`HKCU\...\Run` 开机自启（控制面板可关）；重复启动会通知已有实例显示面板。
+- **保护范围持久化与自动恢复**：成功应用后把白名单进程映像名、全局模式和 `LastArmed` 写入 ini；启动/热更新重启后按映像名自动找回窗口并开启保护，新出现的目标窗口在后续 tick 中自动补齐。
+- **防睡眠与唤醒自动重设**：armed 时阻止空闲睡眠/息屏；处理 `WM_POWERBROADCAST`、`WM_WTSSESSION_CHANGE`、`WM_DISPLAYCHANGE`，记录 `power.*`/`session.change`/`display.change` 并强制重新下发；增加看门狗记录 `guard.stall` 与 60 秒未开启保护的气泡提醒。
+- **降级告警**：注入失败错误码从 `JybMaintain`/shellcode 回传 guard；`SetWindowDisplayAffinity` 返回 8（分层窗口）等失败记 `guard.degraded` 并弹出托盘气泡/写入状态。
+- **退出/撤销确认**：已开启保护时退出确认；空白名单应用前确认。
+- **托盘提醒与状态**：非模态托盘气泡 + 控制面板状态文本/tooltip，覆盖未开启保护、分层窗口异常、唤醒恢复、更新就绪/失败、诊断包上传等。
+- **热更新（下次启动生效）**：后台拉取 `/update/check` 签名清单（离线 ECDSA P-256 公钥内嵌、`X-JYB-Sig` 验证），校验版本/通道/架构/SHA-256/大小后下载到 `%LOCALAPPDATA%\JiYuBlind\updates`；下次启动 `--apply-update` 助手等待旧进程退出、备份并原子替换，失败恢复旧版；失败版本自动跳过；支持服务端公告与检查周期热更新。
+- **详细日志与自动诊断包**：本地日志新增上述事件；默认每 120 分钟上传“上次成功后新增”的事件日志 + 脱敏保护/环境快照到 `/diag`（控制面板可改间隔，0=关闭，单包上限 512KB，失败不推进 checkpoint）；`env.txt` 去掉泄露用户名的日志路径。
+- **配置项**：`[Config] AutoStart`、`[Guard] PreventSleep/AutoRestore/LastArmed/GlobalMode/WhiteListExe`、`[Telemetry] DiagIntervalMin`、`[Update] Url/Key/Channel/Enabled/CheckIntervalMin`。
+- **诊断包/版面**：控制面板新增状态文本、开机自启/防睡眠/自动恢复勾选、自动上传间隔输入、版本号、检查更新/立即上传按钮。
+
+### 改动
+
+- 版本号统一升到 1.2.0（宿主/载荷版本资源、`JYB_VERSION_STR`、User-Agent）；资源版本 `1.2.0.0`。
+- `guard.job`/`guard.degraded` 能区分错误码；`guard.summary` 状态同步到 UI。
+- 新增 `net_http.c`（HTTPS-only WinHTTP 封装）、`notify.c`、`safety.c`、`update.c`、`diag.c`；新增 `update_keys.h` 公钥文件。
+- 兼容旧 `JiYuBlind.ini`（缺省字段取默认值）；`JiYuBlind.ini` 模板更新为 1.2.0 分层密钥配置。
+
+### 已知限制
+
+- 1.1.0 客户端没有拉取/更新代码，首次升级到 1.2.0 仍需人工（或已有远程管理工具）替换一次 exe+ini；1.2.0 之后才由热更新接管。
+- 分层窗口（per-pixel-alpha）的 `err=8` 仍是 WDA 已知边界，只能告警/记录，不能靠该版本修复。
+
+## [Unreleased]
+
+### 新增 —— 诊断日志与远端上报
+
+- **结构化诊断层**（`telemetry.c/.h`）：本地 JSONL（`%LOCALAPPDATA%\JiYuBlind\logs`，4MB × 4 轮转），
+  记录启动、注入每一步失败原因、对账结果与每分钟状态汇总；队列满/管道断/上传失败都只丢日志，不影响主功能。
+- **载荷 → 宿主回传**（`payload/telemetry_protocol.h`）：载荷只写命名管道 `\\.\pipe\JiYuBlind.tel.<宿主pid>`，
+  不落盘、不发网络；宿主用 `GetNamedPipeClientProcessId` 校验来源，只接收自己注入过的进程。
+- **远端上传**（WinHTTP）：`POST` NDJSON 到 `[Telemetry] Url`，`X-JYB-Key` 鉴权；2xx 删批次，
+  4xx 丢弃，5xx/超时指数退避。默认只传告警/错误与会话汇总，不开远端时本地日志照常完整。
+- **崩溃转储**：`SetUnhandledExceptionFilter` + `MiniDumpWriteDump`，dump 落在日志目录并记一条 `crash` 事件。
+- **诊断包**：右键菜单新增"导出诊断包 / 打开日志目录"，导出日志与环境快照（不含窗口标题、路径、用户名）。
+
+### 说明
+
+- 上报只发生在宿主进程，且只上行、不接收远程指令；这是为了不把"注入器 + 联网"变成杀软眼里的 C2 特征。
+- `[Telemetry] Mode` 默认 1（只传警告/错误）；`Url` 留空则只写本地。
+
 ## [1.1.0] - 2026-11-16
 
 ### 修复 —— "用着用着就失效"

@@ -100,3 +100,17 @@ Entry 的语义必须来自模型对真实证据的理解。不得仅依据路�
 
 不预加载、不猜测，也不自行重建这些专项流程。平台调用方式、请求格式、批次上限、审批规则、索引格式细节和恢复步骤由对应Guide、工具说明、模型Prompt和CLI帮助按需提供。
 <!-- aoci:end -->
+
+## 诊断报告工具
+
+用户报障时先拉报告，不要凭猜测改代码：
+
+```bash
+py -3 tools/jyb-report.py                  # 最近 24 小时汇总（会话/失败分组/版本分布）
+py -3 tools/jyb-report.py --hours 72       # 最近 3 天
+py -3 tools/jyb-report.py timeline --sid <sid>   # 单个会话的完整事件时间线
+py -3 tools/jyb-report.py json             # 原始 JSON，便于程序化分析
+```
+
+端点与密钥来自环境变量 `JYB_REPORT_BASE` / `JYB_REPORT_KEY`，或
+`%LOCALAPPDATA%\JiYuBlind\report.json`；也可以从 `JiYuBlind.ini` 的 `[Telemetry]` 读取。

@@ -17,6 +17,7 @@
 // 改分辨率都不清零亲和性，只有重建窗口会清零——见 .probe/reset_probe_result.txt）。
 
 #include <windows.h>
+#include "telemetry_protocol.h"
 
 // CreateRemoteThread 只能直接传一个指针参数，所以参数必须打包成结构体，远端函数签名也必须是"单个指针"。
 // 关键：hwnd 一律用 ULONGLONG（8 字节），保证 32/64 位下其余字段偏移一致——
@@ -37,6 +38,72 @@ typedef struct JYB_ARGS {
 
 static volatile LONG g_want_affinity = 0;   // 0 = 守护停止
 static volatile LONG g_guard_started = 0;
+
+/* ------------------------------------------------------------------ */
+/* 诊断上报：只写宿主的命名管道，不落盘、不发网络                        */
+/* 宿主不在 / 管道没建好 / 写失败 一律静默丢弃；这里绝不能阻塞守护线程   */
+/* ------------------------------------------------------------------ */
+static SRWLOCK       g_tel_lock = SRWLOCK_INIT;
+static HANDLE        g_tel_pipe = INVALID_HANDLE_VALUE;
+static DWORD         g_tel_owner = 0;
+static volatile LONG g_tel_ok = 0;          /* 本轮补设成功次数 */
+static volatile LONG g_tel_fail = 0;        /* 本轮补设失败次数 */
+static volatile LONG g_tel_last_err = 0;
+static DWORD         g_tel_last_report = 0;
+
+static HANDLE jyb_tel_open(void) {
+    wchar_t name[128];
+    if (g_tel_owner == 0) return INVALID_HANDLE_VALUE;
+    if (lstrlenW(JYB_TEL_PIPE_PREFIX) + 16 >= (int)(sizeof(name) / sizeof(name[0]))) {
+        return INVALID_HANDLE_VALUE;
+    }
+    wsprintfW(name, L"%s%lu", JYB_TEL_PIPE_PREFIX, (unsigned long)g_tel_owner);
+    /* 不等管道实例：宿主没起来就丢掉这条，下次事件再试 */
+    return CreateFileW(name, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+}
+
+static void jyb_tel(DWORD code, DWORD a, DWORD b, DWORD c) {
+    jyb_tel_rec rec;
+    DWORD written = 0;
+
+    ZeroMemory(&rec, sizeof(rec));
+    rec.size = (DWORD)sizeof(rec);
+    rec.version = JYB_TEL_REC_VERSION;
+    rec.tick = GetTickCount();
+    rec.pid = GetCurrentProcessId();
+    rec.code = code;
+    rec.a = a;
+    rec.b = b;
+    rec.c = c;
+
+    AcquireSRWLockExclusive(&g_tel_lock);
+    if (g_tel_pipe == INVALID_HANDLE_VALUE) {
+        g_tel_pipe = jyb_tel_open();
+    }
+    if (g_tel_pipe != INVALID_HANDLE_VALUE) {
+        if (!WriteFile(g_tel_pipe, &rec, (DWORD)sizeof(rec), &written, NULL) ||
+            written != (DWORD)sizeof(rec)) {
+            /* 宿主退出后管道会立刻断开：关掉，下次事件再重建 */
+            CloseHandle(g_tel_pipe);
+            g_tel_pipe = INVALID_HANDLE_VALUE;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_tel_lock);
+}
+
+/* 只在有失败、且距上次上报超过 5 秒时才发汇总，避免每秒刷屏。
+   被节流掉的那一轮计数直接丢弃——少报几条也比把日志打爆强。 */
+static void jyb_tel_flush_sweep(void) {
+    LONG ok = InterlockedExchange(&g_tel_ok, 0);
+    LONG fail = InterlockedExchange(&g_tel_fail, 0);
+    LONG last_err = InterlockedExchange(&g_tel_last_err, 0);
+    DWORD now = GetTickCount();
+
+    if (fail <= 0) return;
+    if (g_tel_last_report != 0 && (DWORD)(now - g_tel_last_report) < 5000) return;
+    g_tel_last_report = now;
+    jyb_tel(JYB_TEL_SET_FAIL, (DWORD)last_err, (DWORD)fail, (DWORD)ok);
+}
 
 /* 把本进程顶层窗口的亲和性对齐到 aff；设置时只处理可见窗口，
    撤销（aff == 0）时连隐藏窗口一起恢复 */
@@ -60,9 +127,18 @@ static BOOL CALLBACK jyb_guard_enum(HWND hwnd, LPARAM lp) {
        ERROR_NOT_ENOUGH_MEMORY(8) 失败；短暂等一下再试一次就能成功，
        否则要等下一拍扫描（表现为"新窗口有半秒到两秒的裸奔窗口期"）。 */
     if (!SetWindowDisplayAffinity(hwnd, aff)) {
+        DWORD err;
         Sleep(50);
-        SetWindowDisplayAffinity(hwnd, aff);
+        if (SetWindowDisplayAffinity(hwnd, aff)) {
+            InterlockedIncrement(&g_tel_ok);
+            return TRUE;
+        }
+        err = GetLastError();
+        InterlockedIncrement(&g_tel_fail);
+        InterlockedExchange(&g_tel_last_err, (LONG)err);
+        return TRUE;
     }
+    InterlockedIncrement(&g_tel_ok);
     return TRUE;
 }
 
@@ -108,6 +184,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     if (owner_pid != 0) {
         owner = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
     }
+    jyb_tel(JYB_TEL_START, (DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0), 0, 0);
     /* 必须先建消息队列再装钩子：WINEVENT_OUTOFCONTEXT 依赖本线程的消息循环，
        队列不存在的瞬间装钩子会直接失败（踩过，表现为"补设要等 2s 兜底扫描"） */
     PeekMessageW(&seed, NULL, WM_USER, WM_USER, PM_NOREMOVE);
@@ -118,6 +195,10 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     jyb_dbg(L"hook", (long)(ULONG_PTR)hook);
     if (hook == NULL) {
         jyb_dbg(L"hook_err", (long)GetLastError());
+        jyb_tel(JYB_TEL_HOOK_FAIL, (DWORD)GetLastError(), 0, 0);
+    }
+    else {
+        jyb_tel(JYB_TEL_HOOK_OK, 0, 0, 0);
     }
 
     for (;;) {
@@ -137,6 +218,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
                                           owner != NULL ? &owner : NULL, FALSE,
                                           JYB_SWEEP_MS, QS_ALLINPUT);
         if (owner != NULL && waited == WAIT_OBJECT_0) {
+            jyb_tel(JYB_TEL_OWNER_GONE, 0, 0, 0);
             break;   /* 宿主退出：收手，并把窗口还原 */
         }
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
@@ -160,6 +242,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
             if ((DWORD)(now - last_sweep) >= JYB_MIN_GAP_MS) {
                 last_sweep = now;
                 EnumWindows(jyb_guard_enum, (LPARAM)(ULONG_PTR)aff);
+                jyb_tel_flush_sweep();
             }
         }
     }
@@ -171,6 +254,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     if ((DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0) {
         /* 收手时把本进程里被我们改过的窗口还原（包括隐藏窗口） */
         EnumWindows(jyb_guard_enum, (LPARAM)0);
+        jyb_tel_flush_sweep();
     }
     else {
         /* 退出前又收到了新的保护请求：不要还原，直接交给新线程继续守护 */
@@ -205,12 +289,16 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     if (args->hwnd == 0) {
         return 0xE0000002u;
     }
+    g_tel_owner = args->owner_pid;
     if (!SetWindowDisplayAffinity((HWND)(ULONG_PTR)args->hwnd, args->affinity)) {
         err = GetLastError();
+        jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 0, err ? err : 0xE0000003u);
         /* 失败时把 Win32 错误码带回去，0xE0000003 = 有错误码但为 0（不该发生） */
         return err ? err : 0xE0000003u;
     }
+    jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 1, 0);
     if (args->affinity == 0) {
+        jyb_tel(JYB_TEL_STOP, 0, 0, 0);
         InterlockedExchange(&g_want_affinity, 0);   /* 撤销：守护线程下一拍自己退出并还原 */
         return 1u;
     }
@@ -221,6 +309,7 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     }
     /* 立刻对齐一轮，别等 200ms 之后 */
     EnumWindows(jyb_guard_enum, (LPARAM)(ULONG_PTR)args->affinity);
+    jyb_tel_flush_sweep();
     return 1u;
 }
 

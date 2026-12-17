@@ -2,6 +2,7 @@
 #include "decoy.h"
 #include "guard.h"
 #include "inject_dep.h"
+#include "telemetry.h"
 
 enum {
     f_a = 0, // 捕获
@@ -439,13 +440,16 @@ bool is_unsafe_process_pid(DWORD pid) {
     return is_unsafe;
 }
 
-bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx) {
+bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx, DWORD* out_err) {
+    if (out_err) *out_err = 0;
     if (proc_handle == NULL || target_hwnd == NULL || ptr_inject_ctx == NULL) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
         return false;
     }
 
     BOOL is_wow_64 = FALSE;
     if (!IsWow64Process(proc_handle, &is_wow_64)) {
+        if (out_err) *out_err = GetLastError();
         return false;
     }
     /* 32 位 Windows 上 IsWow64Process 对 32 位目标恒为 FALSE；不能只靠它判断位数。
@@ -454,12 +458,14 @@ bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND targ
     DWORD target_rva = target32 ? ptr_inject_ctx->x86_rva : (DWORD)ptr_inject_ctx->x64_rva;
 
     if (target_rva == 0) {
+        if (out_err) *out_err = ERROR_NOT_SUPPORTED;
         return false;
     }
 
     // 拿到目标进程里 user32.dll 的基址
     ULONG_PTR target_user32_base = get_target_proc_dll_base(proc_handle, pid, L"user32.dll");
     if (target_user32_base == 0) {
+        if (out_err) *out_err = GetLastError();
         return false;
     }
 
@@ -488,12 +494,14 @@ bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND targ
     // 在目标进程申请可执行内存
     LPVOID remote_code = VirtualAllocEx(proc_handle, NULL, code_size, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (remote_code == NULL) {
+        if (out_err) *out_err = GetLastError();
         return false;
     }
 
     // 写入 shellcode
     SIZE_T bytes_written = 0;
     if (!WriteProcessMemory(proc_handle, remote_code, buf, code_size, &bytes_written) || bytes_written != code_size) {
+        if (out_err) *out_err = GetLastError();
         VirtualFreeEx(proc_handle, remote_code, 0, MEM_RELEASE);
         return false;
     }
@@ -501,12 +509,19 @@ bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND targ
     // 创建远程线程 入口点直接是 shellcode 起始
     HANDLE remote_thread = CreateRemoteThread(proc_handle, NULL, 0, (LPTHREAD_START_ROUTINE)remote_code, NULL, 0, NULL);
     if (remote_thread == NULL) {
+        if (out_err) *out_err = GetLastError();
         VirtualFreeEx(proc_handle, remote_code, 0, MEM_RELEASE);
         return false;
     }
 
     DWORD wait_ret = WaitForSingleObject(remote_thread, 100);
-    bool ok = (wait_ret == WAIT_OBJECT_0);
+    bool ok = false;
+    DWORD exit_code = 0;
+    if (wait_ret == WAIT_OBJECT_0 && GetExitCodeThread(remote_thread, &exit_code)) {
+        /* shellcode 的最后一条是 call SetWindowDisplayAffinity; ret，exit_code 就是 BOOL 返回值 */
+        ok = (exit_code != 0);
+    }
+    if (!ok && out_err && wait_ret == WAIT_TIMEOUT) *out_err = ERROR_TIMEOUT;
 
     CloseHandle(remote_thread);
     // 远程线程未结束时不能释放 shellcode 内存，否则目标进程可能在执行已释放的代码时崩溃
@@ -516,11 +531,23 @@ bool inject_set_window_display_affinity(HANDLE proc_handle, DWORD pid, HWND targ
     return ok;
 }
 
-bool do_inject_anti_capture(DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx) {
+bool do_inject_anti_capture(DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx, DWORD* out_err) {
+    HANDLE proc_handle;
+    char img[64];
+    bool ok = false;
+    DWORD dll_err = 0;
+    DWORD shell_err = 0;
+
+    if (out_err) *out_err = 0;
     if (pid == 0 || target_hwnd == NULL || ptr_inject_ctx == NULL) {
+        if (out_err) *out_err = ERROR_INVALID_PARAMETER;
         return false;
     }
-    HANDLE proc_handle = OpenProcess(
+    /* 先记 pid -> 映像名：后续所有事件（含失败的）都能补上 img */
+    tel_note_process(pid);
+    tel_img_of(pid, img, (int)sizeof(img));
+
+    proc_handle = OpenProcess(
         PROCESS_QUERY_INFORMATION |
         PROCESS_VM_READ |
         PROCESS_VM_OPERATION |
@@ -528,20 +555,32 @@ bool do_inject_anti_capture(DWORD pid, HWND target_hwnd, DWORD affinity, struct 
         PROCESS_CREATE_THREAD,
         FALSE, pid);
     if (proc_handle == NULL) {
+        DWORD err = GetLastError();
+        if (out_err) *out_err = err;
+        tel_event(TEL_LVL_WARN, "inject.fail", img, "OpenProcess denied",
+                  (long)pid, (long)err, 0);
         return false;
     }
     /* 主路径：DLL 注入；失败（temp 被拦 / 杀软拦 LoadLibrary / 跨位数不支持）回退 shellcode */
-    bool ok = false;
     {
         BOOL is_wow = FALSE;
         bool target32;
         IsWow64Process(proc_handle, &is_wow);
         /* 32 位宿主上 IsWow64Process 恒为 FALSE，但目标一定是 32 位 */
         target32 = (is_wow != FALSE) || (sizeof(void*) == 4);
-        ok = inject_via_dll(proc_handle, pid, target_hwnd, affinity, target32);
+        ok = inject_via_dll(proc_handle, pid, target_hwnd, affinity, target32, &dll_err);
         if (!ok) {
-            ok = inject_set_window_display_affinity(proc_handle, pid, target_hwnd, affinity, ptr_inject_ctx);
+            ok = inject_set_window_display_affinity(proc_handle, pid, target_hwnd, affinity, ptr_inject_ctx, &shell_err);
         }
+        if (!ok && out_err) {
+            *out_err = dll_err != 0 ? dll_err : shell_err;
+            if (*out_err == 0) *out_err = 0xE0000003u;
+        }
+        /* a = pid, b = 目标位数(1=x64), c = 成功标志；DLL 失败时 inject.fail 里已有具体步骤 */
+        tel_event(ok ? TEL_LVL_INFO : TEL_LVL_WARN, "inject.done", img,
+                  ok ? (affinity == WDA_NONE ? "released" : "protected")
+                     : "all methods failed",
+                  (long)pid, target32 ? 1 : 0, ok ? 1 : 0);
     }
     CloseHandle(proc_handle);
     return ok;
@@ -561,7 +600,7 @@ void remove_anti_capture(HWND hwnd, struct context* ptr_ctx) {
     if (is_unsafe_process_pid(pid)) {
         return;
     }
-    do_inject_anti_capture(pid, hwnd, WDA_NONE, &ptr_ctx->inject_ctx);
+    do_inject_anti_capture(pid, hwnd, WDA_NONE, &ptr_ctx->inject_ctx, NULL);
 }
 
 void CALLBACK WinEventProc(

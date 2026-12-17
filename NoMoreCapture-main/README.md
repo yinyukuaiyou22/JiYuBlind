@@ -4,6 +4,20 @@
 
 单文件 exe，静态 CRT，免运行库，双击即用。
 
+## 目录
+
+- [功能](#功能)
+- [原理](#原理)
+- [架构支持](#架构支持)
+- [编译](#编译)
+- [使用](#使用)
+- [诊断日志与远端上报](#诊断日志与远端上报)
+- [自检与排查开关](#自检与排查开关)
+- [已知边界](#已知边界)
+- [验证与证据](#验证与证据)
+- [仓库结构](#仓库结构)
+- [来源与声明](#来源与声明)
+
 ## 功能
 
 - 目标捕获：按住控制面板上的雷达图标拖到目标窗口上释放，自动识别并加入白名单。
@@ -26,7 +40,7 @@ SetWindowDisplayAffinity 有一个硬性限制：只能修改本进程拥有的�
 
 ### 为什么它不会用着用着就失效
 
-显示亲和性是每个窗口一份的状态，存在内核里、跟着 HWND 走。实测（脚本见 diag/reset_probe.c，Windows 11 26200）：
+显示亲和性是每个窗口一份的状态，存在内核里、跟着 HWND 走。实测（Windows 11 26200，原始输出见 `docs/evidence/05-亲和性存活矩阵-原始输出.txt`）：
 
 | 触发动作 | 亲和性 |
 |---|---|
@@ -72,12 +86,14 @@ x64 版才是完整形态。x86 版遇到 64 位目标不会崩，只是不生�
 
 ## 编译
 
-- 工具链：Visual Studio 2026，工程固定 PlatformToolset=v145。用 VS2022 / VS2019 打开会报 MSB8020，需要重定目标或装 v145 生成工具。
+- 工具链：Visual Studio 2026，工程固定 PlatformToolset=v145。用 VS2022 / VS2019 打开会报 MSB8020，需要重定目标或装 v145 生成工具。只想在本机验证时可以用 `/p:PlatformToolset=v143` 覆盖，嵌套的 payload 工程会跟随同一个工具集。
 - 架构：x64 与 Win32 都是 Release 配置，静态 CRT（/MT），产物为单个 exe。
-- 注入载荷自动编译：主工程里的 BuildInjectedPayloads 目标会先编 payload/payload.vcxproj 的 Win32 与 x64 两份，再把 DLL 复制成 payload32.bin / payload64.bin 供资源嵌入，不需要手动先编 DLL。
+- 注入载荷自动编译：主工程里的 BuildInjectedPayloads 目标会先编 payload/payload.vcxproj 的 Win32 与 x64 两份，再把 DLL 复制成 payload32.bin / payload64.bin 供资源嵌入，不需要手动先编 DLL。嵌套构建会继承宿主的 `$(PlatformToolset)`，命令行覆盖工具集时不会掉回默认值。
 
-    msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=x64 /m
-    msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=Win32 /m
+```bat
+msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=Win32 /m
+```
 
 产物：x64\Release\JiYuBlind.exe 与 Release\JiYuBlind.exe。
 
@@ -85,19 +101,23 @@ x64 版才是完整形态。x86 版遇到 64 位目标不会崩，只是不生�
 
 未签名的注入类程序很容易被 Defender / 杀软启发式拦。构建时如果设置了证书环境变量，工程会自动签名：payload DLL 在复制成 `.bin` / 嵌入 exe **之前**签名，最终 exe 在链接完成后签名。
 
-    rem 方式一：PFX 文件
-    set JYB_SIGN_PFX=D:\certs\jygbl.pfx
-    set JYB_SIGN_PASSWORD=...
+```bat
+rem 方式一：PFX 文件
+set JYB_SIGN_PFX=D:\certs\jygbl.pfx
+set JYB_SIGN_PASSWORD=...
 
-    rem 方式二：证书库指纹
-    set JYB_SIGN_THUMBPRINT=ABCDEF0123456789...
+rem 方式二：证书库指纹
+set JYB_SIGN_THUMBPRINT=ABCDEF0123456789...
 
-    msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+msbuild NoMoreCapture\NoMoreCapture.vcxproj /p:Configuration=Release /p:Platform=x64 /m
+```
 
 也可以对已构建的文件手动签名：
 
-    powershell -ExecutionPolicy Bypass -File sign.ps1 -Path x64\Release\JiYuBlind.exe
-    powershell -ExecutionPolicy Bypass -File sign.ps1 -Path payload_out\x64\payload64.dll
+```powershell
+powershell -ExecutionPolicy Bypass -File sign.ps1 -Path x64\Release\JiYuBlind.exe
+powershell -ExecutionPolicy Bypass -File sign.ps1 -Path payload_out\x64\payload64.dll
+```
 
 要点：
 
@@ -115,21 +135,108 @@ x64 版才是完整形态。x86 版遇到 64 位目标不会崩，只是不生�
 
 ### 配置项（JiYuBlind.ini，与 exe 同目录）
 
-    [Config]
-    WhiteList=1        ; 1=白名单模式，0=全局模式
-    Transparent=1      ; 1=穿透(WDA_EXCLUDEFROMCAPTURE)，0=遮蔽(WDA_MONITOR)
-    BossKey=0          ; 老板键开关
-    HotKeyVk=0         ; 老板键虚拟键码
-    HotKeyMods=0       ; 修饰键
-    Scale=100          ; 主界面背景缩放百分比
-    Background=        ; 自定义背景图路径
-    Mode=0             ; 0=原版行为，1=替换画面（实验，默认关闭）
-    DecoyImage=        ; 替换画面所用图片，留空表示启动时截一张当前桌面
+```ini
+[Config]
+WhiteList=1        ; 1=白名单模式，0=全局模式
+Transparent=1      ; 1=穿透(WDA_EXCLUDEFROMCAPTURE)，0=遮蔽(WDA_MONITOR)
+BossKey=0          ; 老板键开关
+HotKeyVk=0         ; 老板键虚拟键码
+HotKeyMods=0       ; 修饰键
+Scale=100          ; 主界面背景缩放百分比
+Background=        ; 自定义背景图路径
+Mode=0             ; 0=原版行为，1=替换画面（实验，默认关闭）
+DecoyImage=        ; 替换画面所用图片，留空表示启动时截一张当前桌面
+AutoStart=1        ; 1=开机自启（写入 HKCU Run），0=关闭
+
+[Guard]
+PreventSleep=1     ; 1=保护开启时阻止空闲睡眠/息屏
+AutoRestore=1      ; 1=启动/热更新后按上次成功应用的范围自动恢复保护
+LastArmed=0        ; 运行时持久化：上次是否已开启保护（由程序写）
+GlobalMode=0       ; 运行时持久化：上次是否为全局模式（由程序写）
+WhiteListExe=      ; 运行时持久化：上次白名单进程映像名，以 | 分隔（由程序写）
+
+[Telemetry]
+Url=               ; 诊断上报地址，如 https://logs.example.com/ingest；留空=只写本地
+Key=               ; 上报鉴权头 X-JYB-Key（写入专用共享密钥）
+Mode=1             ; 0=只本地 1=只传告警/错误+会话汇总 2=全量
+DiagIntervalMin=120 ; 自动上传增量诊断包间隔（分钟，0=关闭）；控制面板也可改
+
+[Update]
+Url=               ; 更新服务 base；留空则由 Telemetry.Url 去掉 /ingest 推导
+Key=               ; X-JYB-Update-Key（更新专用只读密钥，和上报 key 分开）
+Channel=friends    ; 更新通道
+Enabled=1          ; 1=允许后台检查/下载更新
+CheckIntervalMin=360 ; 检查周期（分钟），服务端清单可在 30..1440 范围内覆盖
+```
+
+`.ini` 里的 `[Telemetry] Key` / `[Update] Key` 会随客户端分发，只用于写入日志或下载更新；读取日志/诊断包用的 `JYB_REPORT_KEY` 和发布版本用的 `JYB_ADMIN_KEY` **不写进客户端**，只配置在管理员本机和服务端环境变量。
+
+### 诊断日志与远端上报
+
+每次运行都会在 `%LOCALAPPDATA%\JiYuBlind\logs\telemetry.jsonl` 写结构化日志（JSONL，4MB × 4 轮转）。
+托盘/主窗口右键菜单里新增了：
+
+- **导出诊断包**：把日志、脱敏环境快照复制到一个 `diag_<时间>` 文件夹并打开，压缩后发给开发者即可。
+- **打开日志目录**：直接定位到日志文件。
+- **立即上传诊断包**：立即把“上次成功上传之后新增”的详细日志 + 保护状态快照上传到 `/diag`（默认每 120 分钟自动上传一次，可在控制面板修改间隔，0=关闭；单包上限 512KB，失败不推进进度）。
+- **检查更新**：立即触发一次更新检查（默认后台每 6 小时检查，不打断当前保护）。
+
+### 保护保险与热更新
+
+- **单实例 + 开机自启**：同一用户会话只允许一个宿主进程；开机自启写入 `HKCU\...\Run`，控制面板可关。启动/热更新重启后若上次成功点过“应用”，会按持久化的进程映像名自动恢复白名单（全局模式也恢复），打开目标窗口后自动补齐；控制面板可关 `AutoRestore`。
+- **防睡眠与唤醒重设**：保护开启时用 `SetThreadExecutionState` 阻止空闲睡眠/息屏；收到休眠/唤醒、锁屏/解锁、远控连接、分辨率变化事件后记录 `power.*`/`session.change`/`display.change` 日志并强制重新下发亲和性；合盖/电源策略/强制关机无法阻止，但恢复后会重新校验。
+- **降级告警**：当目标窗口 `SetWindowDisplayAffinity` 返回错误 8（分层窗口）或其他注入失败时，记录 `guard.degraded` 并在托盘状态/气泡提示“窗口无法防录屏”；这类分层窗口仍是已知限制，不能靠重启解决。
+- **退出/撤销确认**：已开启保护时退出程序先确认；白名单模式下应用空白名单也会先确认。
+- **热更新**：后台向 `/update/check` 拉取最新发布清单，验证内置 ECDSA P-256 公钥签名、校验版本/通道/架构/大小/SHA-256 后下载到 `%LOCALAPPDATA%\JiYuBlind\updates`；下次启动最早阶段由新 exe 的 `--apply-update` 助手等待旧进程退出、备份旧 exe、替换并启动新 exe，失败会恢复旧版并记录失败版本避免死循环。当前 1.1.0 没有任何拉取代码，**首次升级到 1.2.0 需要人工（或已有远程管理工具）替换一次 exe+ini**，之后才由热更新接管。
+- **提醒方式**：只使用托盘气泡 + 控制面板状态文本 + 托盘 tooltip，不弹异常模态框；`guard.summary` 每分钟汇总处于 `some processes not protected` 状态时会持续显示异常数。
+
+日志的来源分两段：宿主（本 exe）记录启动、注入每一步失败原因、对账结果、崩溃；
+载荷（注入到目标进程的 DLL）只通过命名管道 `\\.\pipe\JiYuBlind.tel.<宿主pid>` 上报
+关键步骤（钩子安装、补设失败计数、宿主消失），**不在第三方进程里落盘或发网络**。
+
+远端上报是可选功能，默认只传警告/错误和每分钟一次的对账汇总，不传窗口标题、路径和用户名。
+本地日志始终完整保留，关掉远端不影响排查。
+
+服务端只需要一个 HTTP 端点：接收 `POST`，`Content-Type: application/x-ndjson`，
+每行一条 JSON 事件，返回 2xx 即视为接收成功；`400/413/415/422` 会被视为坏批次丢弃，
+`401/403/404` 保留并退避重试（通常是密钥或路由配错，修好后积压会自动补传），
+`5xx`/超时按 5 秒起指数退避重试。事件字段：
+
+```text
+t(UTC 时间) sid(本次运行 id) ver(版本) os(10.0.x) arch(x64/x86) comp(H/P)
+ev(事件名) lvl(1信息 2警告 3错误) pid img(映像名) a b c(数值槽) msg(简述)
+```
+
+常用事件：`app.start`、`guard.arm`、`guard.job`、`guard.summary`、`guard.rebind`、
+`inject.fail`（msg=失败步骤）、`inject.done`、`payload.maintain`、`payload.set_fail`、`crash`；
+  1.2.0 新增 `guard.degraded`、`guard.rearm`、`guard.restore`、`guard.stall`、`power.suspend/resume`、`power.hold`、`session.change`、`display.change`、`autostart.set/fail`、`update.check/download/verify_fail/staged/apply_ok/apply_fail/notice`、`diag.upload/fail`。
+
+服务端可以用任何能收 HTTP 的东西，仓库里自带一个可部署的实现：
+[`server/jyb-ingest`](../server/jyb-ingest/README.md)（Node + Postgres），
+提供 `/ingest`、`/report`、`/timeline` 和一个网页报告页；也可以换成
+OpenObserve / VictoriaLogs 这类单二进制日志库。
+
+拉报告不用开浏览器（`JYB_REPORT_KEY` 使用报告专用密钥，不再复用客户端的 `Telemetry.Key`）：
+
+```bash
+py -3 tools/jyb-report.py                        # 最近 24 小时汇总
+py -3 tools/jyb-report.py --hours 72             # 最近 3 天
+py -3 tools/jyb-report.py timeline --sid <sid>   # 单个会话时间线（含事件时间/接收时间）
+py -3 tools/jyb-report.py diag-list --sid <sid>  # 查看该会话自动上传的诊断包
+py -3 tools/jyb-report.py diag --sid <sid> --out bundle.ndjson
+```
+
+服务端接口与发布工具见 [`server/jyb-ingest/README.md`](../server/jyb-ingest/README.md)；发布签名清单/更新包使用 `node tools/jyb-release.js ...`（私钥放 `.release-keys/`，不要提交）。
+
+隐私与误报提示：客户端只做单向出站 HTTPS 请求（诊断事件、增量诊断包、拉取签名清单/更新包），不接受任何入站远程指令；更新包只在下次启动由助手模式替换。诊断包不包含窗口标题、路径、用户名或密钥，环境快照只保留版本/系统/架构/端点/会话 id。如果发布版不想默认联网，把 `Mode` 设为 0 或留空 `Url` 即可；也可以构建时用 `JYB_TELEMETRY_DEFAULT_URL` / `JYB_UPDATE_DEFAULT_URL` / `JYB_UPDATE_DEFAULT_KEY` 宏写入默认值。
 
 ### 自检与排查开关
 
 - JYB_TEST_HWND=<十进制窗口句柄>：启动时把该窗口所属进程加入白名单并直接开启对账，便于无人值守验证。
-- JYB_INJECT_LOG=1：写日志到 %TEMP%\jyb_inject_log.txt（注入步骤）和 %TEMP%\jyb_payload_log.txt（载荷守护线程）。
+- JYB_INJECT_LOG=1：额外写日志到 %TEMP%\jyb_inject_log.txt（注入步骤）和 %TEMP%\jyb_payload_log.txt（载荷守护线程）。
+- JYB_TELEMETRY_URL / JYB_TELEMETRY_KEY：覆盖 ini 里的上报地址与令牌，不重新编译就能换端点。
+- JYB_UPDATE_URL / JYB_UPDATE_KEY：覆盖 ini 的 `[Update]` 更新地址/密钥，便于本地测试。
+- JYB_DIAG_INTERVAL_MIN：覆盖自动诊断包上传间隔（分钟，0=关闭，便于测试）。
 
 ## 已知边界
 
@@ -149,10 +256,21 @@ x64 版才是完整形态。x86 版遇到 64 位目标不会崩，只是不生�
 
 ## 验证与证据
 
-- diag/reset_probe.c：亲和性在各类事件后的存活矩阵。
-- diag/recreate_target.c：模拟同进程销毁并重建窗口，在 +250ms / +1200ms 取样。
-- diag/shot.ps1：GDI BitBlt 抓屏存 PNG 并取指定点颜色，用来验证抓到的画面里有没有这个窗口。
-- docs/evidence：旧版窗口重建后失效、新版重建后仍被排除、真实 Edge 窗口被排除的抓屏对比。
+- `docs/evidence/`：旧版窗口重建后失效、新版重建后仍被排除、真实 Edge 窗口被排除的抓屏对比。
+- `docs/evidence/05-亲和性存活矩阵-原始输出.txt`：亲和性在隐藏 / 全屏 / 改分辨率 / 重建后的存活矩阵原始输出。
+
+开发期使用的探针（`reset_probe.c`、`recreate_target.c`、`shot.ps1`）未随本仓库分发；
+修改注入策略前，建议按上面的矩阵重新复跑。
+
+## 仓库结构
+
+| 路径 | 作用 |
+|---|---|
+| `NoMoreCapture-main/NoMoreCapture/` | 宿主 exe：窗口、控制面板、guard 对账、注入、诊断层 |
+| `NoMoreCapture-main/payload/` | 注入载荷 DLL，以及宿主/载荷共享的管道协议 |
+| `server/jyb-ingest/` | 诊断日志接收服务（Node + Postgres，可部署到任意容器/PaaS） |
+| `tools/jyb-report.py` | 命令行拉取诊断报告（汇总 / 时间线 / 原始 JSON） |
+| `docs/evidence/` | 亲和性存活矩阵与抓屏对比证据 |
 
 ## 来源与声明
 

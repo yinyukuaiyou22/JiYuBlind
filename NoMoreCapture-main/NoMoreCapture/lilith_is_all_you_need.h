@@ -3,6 +3,7 @@
 
 #include <Windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <stdbool.h>
 #include <strsafe.h>
 #include <windowsx.h>
@@ -22,6 +23,8 @@
 #define WM_TRAYICON (WM_USER + 1)
 
 #define WM_GUARD_TICK      (WM_USER + 101)
+#define WM_JYB_NOTIFY      (WM_USER + 102)
+#define WM_JYB_STATUS      (WM_USER + 103)
 
 enum {
     threshold = 3
@@ -106,6 +109,7 @@ struct guard_pid_state {
     DWORD want;               /* 期望的亲和性 */
     DWORD last_ok;            /* 上一次下发成功的 tick */
     DWORD last_try;
+    DWORD last_err;           /* 最近一次失败的错误码（8=分层窗口 WDA 失败） */
     bool  ok;
     volatile LONG pending;
 };
@@ -114,6 +118,10 @@ struct guard_ctx {
     struct guard_entry entries[GUARD_MAX_ENTRIES];
     int  count;
 
+    /* 上次成功应用的保护范围：重启/热更新后按映像名自动恢复 */
+    wchar_t saved_exes[GUARD_MAX_ENTRIES][MAX_PATH];
+    int saved_exe_count;
+
     struct guard_pid_state pids[GUARD_MAX_PIDS];
 
     bool armed;               /* 用户点过"应用"之后为 true */
@@ -121,12 +129,21 @@ struct guard_ctx {
     volatile LONG busy;       /* worker 正在执行一批注入 */
     volatile LONG stop;
     DWORD last_force;         /* 上一次全量重发的 tick */
+    volatile LONG last_tick;  /* guard_tick 最近一次执行的 tick（看门狗用） */
 
     UINT_PTR timer;
     HANDLE   worker;
     HANDLE   wake;
     HANDLE   idle;
     CRITICAL_SECTION lock;
+};
+
+struct safety_ctx {
+    HANDLE single_mutex;
+    HANDLE watchdog_thread;
+    HANDLE watchdog_stop;
+    volatile LONG stop;
+    int sleep_blocked;
 };
 
 struct context {
@@ -157,6 +174,23 @@ struct context {
     struct cfg_ctx {
         wchar_t background_path[MAX_PATH];  // 自定义背景图路径，空串表示使用内置背景
         int scale_percent;                  // 背景缩放百分比，100 = 原始大小
+        wchar_t telemetry_url[512];         // 诊断日志上报地址；空 = 只写本地
+        wchar_t telemetry_key[128];         // 上报鉴权头 X-JYB-Key
+        int telemetry_mode;                 // 0=只本地 1=只传告警/错误 2=全量
+
+        int autostart;                      // 开机自启（HKCU Run）
+        int prevent_sleep;                  // 保护开启时阻止空闲睡眠/息屏
+        int auto_restore;                   // 启动/更新后恢复上次保护范围
+        int last_armed;                     // 上次是否 armed（持久化）
+        int last_global_mode;               // 上次是否为全局模式
+
+        wchar_t update_url[512];            // 更新服务 base；空则从 telemetry_url 推导
+        wchar_t update_key[128];            // X-JYB-Update-Key
+        wchar_t update_channel[32];         // 更新通道，默认 friends
+        int update_enabled;                 // 1=启用后台检查/下载
+        int update_check_interval_min;      // 检查周期（分钟）
+
+        int diag_interval_min;              // 自动诊断包上传间隔（分钟，0=关闭）
     };
     struct misc_ctx {
         POINT pt_mouse_down;
@@ -170,6 +204,7 @@ struct context {
     struct decoy_ctx decoy;
     HWINEVENTHOOK win_hook;
     struct guard_ctx guard;
+    struct safety_ctx safety;
 };
 
 
@@ -211,6 +246,7 @@ bool rebuild_background(struct context* ptr_ctx);
 void show_preview_window(const wchar_t* background_path, int scale_percent);
 void config_load(struct context* ptr_ctx);
 void config_save(struct context* ptr_ctx);
+void config_save_guard_state(struct context* ptr_ctx);
 
 //DLGPROC dlg_proc; // 回调函数
 
@@ -228,12 +264,12 @@ void CALLBACK WinEventProc(HWINEVENTHOOK hWinEventHook, DWORD event, HWND hwnd, 
 
 bool init_inject_ctx(struct inject_context* ptr_ctx);
 
-/* 注入（worker 线程调用；同步阻塞） */
-bool do_inject_anti_capture(DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx);
+/* 注入（worker 线程调用；同步阻塞）。out_err 可为 NULL，失败时返回最后错误码 */
+bool do_inject_anti_capture(DWORD pid, HWND target_hwnd, DWORD affinity, struct inject_context* ptr_inject_ctx, DWORD* out_err);
 bool is_unsafe_process_pid(DWORD pid);
 
-/* DLL 注入路径（主路径）；失败时上层回退到 shellcode */
-bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, bool target_is_wow64);
+/* DLL 注入路径（主路径）；失败时上层回退到 shellcode。out_err 返回失败步骤的错误码 */
+bool inject_via_dll(HANDLE proc_handle, DWORD pid, HWND target_hwnd, DWORD affinity, bool target_is_wow64, DWORD* out_err);
 
 #define WM_INJECT_FINISHED (WM_USER + 100)
 

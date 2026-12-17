@@ -28,6 +28,21 @@ void guard_kick(struct context* ptr_ctx);                   /* 有窗口事件�
 void guard_tick(struct context* ptr_ctx);                   /* 定时器/消息驱动的对账主体 */
 void guard_flush(struct context* ptr_ctx, DWORD timeout_ms);/* 等 worker 把当前这轮下发做完 */
 void guard_remove_all(struct context* ptr_ctx);             /* 撤销所有保护（退出/取消应用） */
+void guard_force_reapply(struct context* ptr_ctx);          /* 唤醒/锁屏/显示变化后强制重发 */
+
+/* 状态查询（供托盘/看门狗/日志使用） */
+struct guard_status_snapshot {
+    int active;
+    int ok;
+    int fail;
+    DWORD degraded_err;
+    wchar_t fail_img[64];
+};
+void guard_get_status(struct context* ptr_ctx, struct guard_status_snapshot* out);
+
+/* 持久化恢复：按上次成功应用的范围自动恢复 */
+void guard_restore_saved(struct context* ptr_ctx);
+void guard_sync_saved_entries(struct context* ptr_ctx, bool is_global_mode);
 
 /* 白名单记账（按进程绑定：同进程的新窗口自动算作受保护） */
 void guard_clear_entries(struct context* ptr_ctx);

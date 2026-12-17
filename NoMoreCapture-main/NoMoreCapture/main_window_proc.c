@@ -1,7 +1,12 @@
 #include "context.h"
 #include "lilith_is_all_you_need.h"
 #include "decoy.h"
+#include "diag.h"
 #include "guard.h"
+#include "notify.h"
+#include "safety.h"
+#include "telemetry.h"
+#include "update.h"
 
 enum {
     f_a = 0, // 捕获
@@ -26,6 +31,11 @@ void show_lilith_pop_menu(struct context* ptr_ctx,const POINT *pt_screen) {
     if (menu_handle != NULL) {
         HMENU sub_menu_handle = GetSubMenu(menu_handle, 0);
         if (sub_menu_handle != NULL) {
+            AppendMenuW(sub_menu_handle, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_EXPORT, L"导出诊断包");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_OPEN_LOG, L"打开日志目录");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_UPLOAD_NOW, L"立即上传诊断包");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_CHECK_UPDATE_NOW, L"检查更新");
             SetForegroundWindow(ptr_ctx->window_hwnd);
             TrackPopupMenu(sub_menu_handle, TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN, pt_screen->x, pt_screen->y, 0, ptr_ctx->window_hwnd, NULL);
         }
@@ -40,6 +50,11 @@ void show_tray_pop_menu(struct context *ptr_ctx) {
     if (menu_handle != NULL) {
         HMENU sub_menu_handle = GetSubMenu(menu_handle, 0);
         if (sub_menu_handle != NULL) {
+            AppendMenuW(sub_menu_handle, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_EXPORT, L"导出诊断包");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_OPEN_LOG, L"打开日志目录");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_UPLOAD_NOW, L"立即上传诊断包");
+            AppendMenuW(sub_menu_handle, MF_STRING, ID_CHECK_UPDATE_NOW, L"检查更新");
             SetForegroundWindow(ptr_ctx->window_hwnd);
             TrackPopupMenu(sub_menu_handle, TPM_RIGHTBUTTON | TPM_TOPALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, ptr_ctx->window_hwnd, NULL);
             PostMessage(ptr_ctx->window_hwnd, WM_NULL, 0, 0); // 神秘windows
@@ -53,6 +68,18 @@ LRESULT CALLBACK lilith_wndproc(
     WPARAM wparam,
     LPARAM lparam
 ) {
+    /* 第二个实例被拉起时广播过来的消息：弹出已有实例的面板并提示 */
+    if (msg == safety_show_panel_message()) {
+        struct context* dup_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if (dup_ctx != NULL) {
+            if (dup_ctx->panel_ctx.panel_hwnd != NULL) {
+                ShowWindow(dup_ctx->panel_ctx.panel_hwnd, SW_SHOW);
+                SetForegroundWindow(dup_ctx->panel_ctx.panel_hwnd);
+            }
+            notify_balloon_now(dup_ctx, L"JiYuBlind", L"JiYuBlind 已在运行", NIIF_INFO);
+        }
+        return 0;
+    }
     switch (msg) {
     case WM_NCCALCSIZE:
         if (wparam == TRUE) {
@@ -166,6 +193,28 @@ LRESULT CALLBACK lilith_wndproc(
                 L"JiYuBlind - 关于", MB_OK | MB_ICONINFORMATION);
             break;
         }
+        case ID_DIAG_EXPORT: {
+            tel_export_bundle(hwnd);
+            break;
+        }
+        case ID_DIAG_OPEN_LOG: {
+            tel_open_log_dir();
+            break;
+        }
+        case ID_DIAG_UPLOAD_NOW: {
+            if (ptr_ctx != NULL) {
+                diag_trigger_now(ptr_ctx);
+                notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在上传诊断包…", NIIF_INFO);
+            }
+            break;
+        }
+        case ID_CHECK_UPDATE_NOW: {
+            if (ptr_ctx != NULL) {
+                update_trigger_check(ptr_ctx);
+                notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在检查更新…", NIIF_INFO);
+            }
+            break;
+        }
         case ID_HELP: {
             // TODO:加一个更精良的UI
             const wchar_t* help_text =
@@ -188,7 +237,7 @@ LRESULT CALLBACK lilith_wndproc(
         }
         case ID_EXIT: {
             SendMessage(hwnd, WM_CLOSE, 0, 0);
-            break;
+            return 0;
         }
         case ID_HIDE: {
             ShowWindow(hwnd, SW_HIDE);
@@ -239,14 +288,41 @@ LRESULT CALLBACK lilith_wndproc(
         PostQuitMessage(0);
         return 0;
     }
+    case WM_CLOSE: {
+        struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if (!safety_confirm_exit(ptr_ctx, hwnd)) {
+            return 0;
+        }
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    case WM_JYB_NOTIFY:
+    case WM_JYB_STATUS: {
+        struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        notify_handle_message(ptr_ctx, msg, wparam, lparam);
+        return 0;
+    }
     case WM_GUARD_TICK: {
         struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         guard_tick(ptr_ctx);
         return 0;
     }
-    case WM_DISPLAYCHANGE:      /* 远控/改分辨率/切显示器：重算一遍 */
-    case WM_SETTINGCHANGE:
+    case WM_POWERBROADCAST: {
+        struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        safety_on_power(ptr_ctx, wparam);
+        return 1;
+    }
     case WM_WTSSESSION_CHANGE: {
+        struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        safety_on_session(ptr_ctx, wparam);
+        return 0;
+    }
+    case WM_DISPLAYCHANGE: {
+        struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        safety_on_display_change(ptr_ctx);
+        break;
+    }
+    case WM_SETTINGCHANGE: {
         struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         guard_kick(ptr_ctx);
         break;
