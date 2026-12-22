@@ -13,7 +13,13 @@
 #define IDC_CURSOR_USING                110
 #define IDR_PAYLOAD32                   112
 #define IDR_PAYLOAD64                   113
-#define IDC_WHITELIST_RAD               1001
+#define IDD_PREFERENCES                 114
+#define IDC_TITLE                       1050
+#define IDC_REFRESH                     1051
+#define IDC_SCOPE_HINT                  1052
+#define IDC_SETTINGS                    1053
+#define IDC_MIGRATION                   1054
+#define IDC_WINDOWS                     1055
 #define IDC_ALL_WINDOW                  1002
 #define IDC_TRANSPARENT_RAD             1005
 #define IDC_RADIO7                      1007

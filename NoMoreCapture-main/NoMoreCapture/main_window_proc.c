@@ -8,16 +8,10 @@
 #include "telemetry.h"
 #include "update.h"
 
-enum {
-    f_a = 0, // 捕获
-    f_b = 1, // 是否是类名
-    f_c = 2, // 是否是白名单模式
-    f_d = 3, // 是否是透明模式
-    f_e = 4, // 是否开启老板键
-    f_f = 5, // 是否已经注册热键
-    f_g = 6, // 是否开启保存
-    f_h = 7
-};
+/* 仅运行时追加到托盘/悬浮窗菜单；不改冻结的 resource.h/.rc */
+#define ID_STOP_PROTECT 40032
+#define TRAY_SINGLE_CLICK_TIMER 0x6A2E
+static DWORD g_tray_last_dblclick = 0;
 
 inline bool is_a_move_opt(int prev_x, int prev_y, int curr_x, int curr_y) {
     return (abs(prev_x - curr_x) > threshold) || (abs(prev_y - curr_y) > threshold);
@@ -32,6 +26,9 @@ void show_lilith_pop_menu(struct context* ptr_ctx,const POINT *pt_screen) {
         HMENU sub_menu_handle = GetSubMenu(menu_handle, 0);
         if (sub_menu_handle != NULL) {
             AppendMenuW(sub_menu_handle, MF_SEPARATOR, 0, NULL);
+            if (guard_is_armed(ptr_ctx)) {
+                AppendMenuW(sub_menu_handle, MF_STRING, ID_STOP_PROTECT, L"停止保护");
+            }
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_EXPORT, L"导出诊断包");
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_OPEN_LOG, L"打开日志目录");
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_UPLOAD_NOW, L"立即上传诊断包");
@@ -51,6 +48,9 @@ void show_tray_pop_menu(struct context *ptr_ctx) {
         HMENU sub_menu_handle = GetSubMenu(menu_handle, 0);
         if (sub_menu_handle != NULL) {
             AppendMenuW(sub_menu_handle, MF_SEPARATOR, 0, NULL);
+            if (guard_is_armed(ptr_ctx)) {
+                AppendMenuW(sub_menu_handle, MF_STRING, ID_STOP_PROTECT, L"停止保护");
+            }
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_EXPORT, L"导出诊断包");
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_OPEN_LOG, L"打开日志目录");
             AppendMenuW(sub_menu_handle, MF_STRING, ID_DIAG_UPLOAD_NOW, L"立即上传诊断包");
@@ -162,16 +162,23 @@ LRESULT CALLBACK lilith_wndproc(
         if (wparam == 1001) { // 我滴图标
             switch (LOWORD(lparam)) {
             case WM_LBUTTONDBLCLK: {
-                ShowWindow(ptr_ctx->window_hwnd, SW_SHOW);
-                //双击
+                g_tray_last_dblclick = GetTickCount();
+                KillTimer(hwnd, TRAY_SINGLE_CLICK_TIMER);
+                ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_SHOW);
+                SetForegroundWindow(ptr_ctx->panel_ctx.panel_hwnd);
                 break;
             }
             case WM_LBUTTONUP: {
-                show_tray_pop_menu(ptr_ctx);
-                //左键
+                /* 延后到双击判定时间之后再弹菜单，避免真实双击的第一下先弹出菜单。 */
+                if (g_tray_last_dblclick != 0 &&
+                    (DWORD)(GetTickCount() - g_tray_last_dblclick) < 300) break;
+                KillTimer(hwnd, TRAY_SINGLE_CLICK_TIMER);
+                if (SetTimer(hwnd, TRAY_SINGLE_CLICK_TIMER, GetDoubleClickTime(), NULL) == 0)
+                    show_tray_pop_menu(ptr_ctx);
                 break;
             }
             case WM_RBUTTONUP: {
+                KillTimer(hwnd, TRAY_SINGLE_CLICK_TIMER);
                 show_tray_pop_menu(ptr_ctx);
                 //右键
                 break;
@@ -179,6 +186,15 @@ LRESULT CALLBACK lilith_wndproc(
             }
         }
         return 0;
+    }
+    case WM_TIMER: {
+        if (wparam == TRAY_SINGLE_CLICK_TIMER) {
+            struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+            KillTimer(hwnd, TRAY_SINGLE_CLICK_TIMER);
+            if (ptr_ctx != NULL) show_tray_pop_menu(ptr_ctx);
+            return 0;
+        }
+        break;
     }
     case WM_COMMAND: {
         struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
@@ -216,23 +232,25 @@ LRESULT CALLBACK lilith_wndproc(
             break;
         }
         case ID_HELP: {
-            // TODO:加一个更精良的UI
-            const wchar_t* help_text =
-                L"【JiYuBlind - 使用手册】\n\n"
-                L"1.目标捕获\n"
-                L"按住控制面板上的雷达图标拖动到目标窗口释放，即可自动识别窗口并添加到白名单列表中。\n\n"
-                L"2.捕获模式设置\n"
-                L"• 白名单模式：仅对列表内添加的窗口生效防截图/录屏。\n"
-                L"• 全局模式：关闭白名单后，强制注入并隐藏除系统核心进程外的所有窗口。\n"
-                L"• 穿透模式：开启时，截图/录屏中该窗口完全不显示(WDA_EXCLUDEFROMCAPTURE)；关闭时，显示为纯黑块(WDA_MONITOR)。\n\n"
-                L"3.老板键功能\n"
-                L"4.设置热键后（注意避开系统保留按键如F12），按下即可一键隐藏/显示目标窗口，同时隐藏 JiYuBlind 软件自身界面。\n\n"
-                L"5.注入安全提示\n"
-                L"为了防止系统崩溃黑屏，JiYuBlind 已自动屏蔽对 explorer.exe、dwm.exe 等系统核心进程的注入。\n\n"
-                L"6.实验功能：替换画面（托盘菜单开启）\n"
-                L"开启后，受保护窗口在截图/录屏里会被替换成一张预备图（默认是启动时抓的桌面快照），你自己的屏幕完全不受影响。\n"
-                L"注意：只覆盖走 BitBlt / DXGI 桌面复制的抓屏；走 WGC 或自带驱动的录屏可能绕过。";
-            MessageBoxW(hwnd, help_text, L"JiYuBlind 帮助", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(hwnd, L"在面板列表中选择一个窗口并点击“应用”，只保护该窗口；同一程序的其他窗口不受影响。\n"
+                         L"再次点击“取消保护”，或从托盘菜单选择“停止保护”，即可取消。\n"
+                         L"关闭面板不会退出程序，可从托盘菜单重新打开。",
+                         L"JiYuBlind · 帮助", MB_OK | MB_ICONINFORMATION);
+            break;
+        }
+        case ID_STOP_PROTECT: {
+            if (ptr_ctx != NULL) {
+                bool was_active = guard_is_armed(ptr_ctx) || guard_target_hwnd(ptr_ctx) != NULL;
+                if (was_active) {
+                    HWND target = guard_target_hwnd(ptr_ctx);
+                    bool ok = guard_disarm_window(ptr_ctx);
+                    bool confirmed = ok && !guard_is_armed(ptr_ctx);
+                    if (confirmed) notify_operation_stopped(ptr_ctx);
+                    else if (ok) notify_operation_stopping(ptr_ctx, target);
+                    else notify_operation_stop_failed(ptr_ctx, L"无法停止保护，请重试。");
+                }
+                notify_refresh_status(ptr_ctx);
+            }
             break;
         }
         case ID_EXIT: {
@@ -253,30 +271,6 @@ LRESULT CALLBACK lilith_wndproc(
         }
         case ID_CALL_PANEL: {
             ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_SHOW);
-            break;
-        }
-        case ID_TOGGLE_DECOY: {
-            /* 实验功能：替换画面。默认关闭，每次开启都会提示风险 */
-            if (ptr_ctx->decoy.active) {
-                decoy_enable(ptr_ctx, false);
-                ptr_ctx->decoy.mode = 0;
-            }
-            else {
-                if (MessageBoxW(hwnd,
-                    L"「替换画面」是实验功能：\n\n"
-                    L"· 只影响截图/录屏结果，你自己的屏幕不受影响\n"
-                    L"· 仅在受保护窗口的区域生效，其余区域仍是真实画面\n"
-                    L"· 部分录屏软件（走 WGC 或自带驱动的）可能绕过\n"
-                    L"· 未指定图片时，会自动抓一张当前桌面作为替身\n\n"
-                    L"确定开启吗？",
-                    L"JiYuBlind - 实验功能", MB_YESNO | MB_ICONWARNING) == IDYES) {
-                    ptr_ctx->decoy.mode = 1;
-                    if (!decoy_enable(ptr_ctx, true)) {
-                        MessageBoxW(hwnd, L"替身画面启动失败（可能是不支持的系统版本）",
-                                    L"JiYuBlind", MB_OK | MB_ICONERROR);
-                    }
-                }
-            }
             break;
         }
         default:
@@ -326,38 +320,6 @@ LRESULT CALLBACK lilith_wndproc(
         struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
         guard_kick(ptr_ctx);
         break;
-    }
-    case WM_HOTKEY: {
-        if (wparam == HOTKEY_ID) {
-            struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-            if (ptr_ctx != NULL) {
-                // 修正 1：检查 f_e (老板键是否启用)，而不是 2 (白名单模式)
-                if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_e) != 0) {
-
-                    // 修正 2：使用独立变量维护状态，每次取反
-                    ptr_ctx->panel_ctx.is_boss_key_hidden = !ptr_ctx->panel_ctx.is_boss_key_hidden;
-                    int show_cmd = ptr_ctx->panel_ctx.is_boss_key_hidden ? SW_HIDE : SW_SHOW;
-
-                    // 修正 3：隐藏目标窗口（仅针对白名单模式生效，因为全局模式不知道目标是谁）
-                    if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0) {
-                        int n_entry = guard_count(ptr_ctx);
-                        for (int i = 0; i < n_entry; i++) {
-                            HWND target_hwnd = guard_hwnd_at(ptr_ctx, i);
-                            if (target_hwnd != NULL && IsWindow(target_hwnd)) {
-                                ShowWindow(target_hwnd, show_cmd);
-                            }
-                        }
-                    }
-
-                    // 隐藏 Lilith 自己的 UI
-                    ShowWindow(ptr_ctx->window_hwnd, show_cmd);
-                    if (ptr_ctx->panel_ctx.panel_hwnd) {
-                        ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, show_cmd);
-                    }
-                }
-            }
-        }
-        return 0;
     }
     default:
         return DefWindowProcW(hwnd, msg, wparam, lparam);

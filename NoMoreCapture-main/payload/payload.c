@@ -17,6 +17,7 @@
 // 改分辨率都不清零亲和性，只有重建窗口会清零——见 .probe/reset_probe_result.txt）。
 
 #include <windows.h>
+#include <stdbool.h>
 #include "telemetry_protocol.h"
 
 // CreateRemoteThread 只能直接传一个指针参数，所以参数必须打包成结构体，远端函数签名也必须是"单个指针"。
@@ -38,6 +39,10 @@ typedef struct JYB_ARGS {
 
 static volatile LONG g_want_affinity = 0;   // 0 = 守护停止
 static volatile LONG g_guard_started = 0;
+/* 单窗口保护状态：只守护这一个 HWND，绝不扩散到同进程其它窗口。
+   g_state_lock 保护 g_target_hwnd 与 g_want_affinity 的成对切换。 */
+static SRWLOCK g_state_lock = SRWLOCK_INIT;
+static ULONGLONG g_target_hwnd = 0;
 
 /* ------------------------------------------------------------------ */
 /* 诊断上报：只写宿主的命名管道，不落盘、不发网络                        */
@@ -105,41 +110,49 @@ static void jyb_tel_flush_sweep(void) {
     jyb_tel(JYB_TEL_SET_FAIL, (DWORD)last_err, (DWORD)fail, (DWORD)ok);
 }
 
-/* 把本进程顶层窗口的亲和性对齐到 aff；设置时只处理可见窗口，
-   撤销（aff == 0）时连隐藏窗口一起恢复 */
-static BOOL CALLBACK jyb_guard_enum(HWND hwnd, LPARAM lp) {
-    DWORD aff = (DWORD)(ULONG_PTR)lp;
+/* 只把指定的那一个顶层窗口的亲和性对齐到 aff。
+   设置保护时只处理可见窗口；撤销（aff == 0）时连隐藏窗口一起恢复。 */
+static void jyb_apply_one(HWND hwnd, DWORD aff) {
     DWORD pid = 0;
     DWORD cur = 0;
+    if (hwnd == NULL || !IsWindow(hwnd)) {
+        return;
+    }
     GetWindowThreadProcessId(hwnd, &pid);
     if (pid != GetCurrentProcessId()) {
-        return TRUE;
+        return;
     }
-    /* 设置保护时只处理可见窗口；撤销（aff == 0）时必须连隐藏窗口一起恢复，
-       否则老板键隐藏过的窗口在宿主退出后会永久保留 WDA。 */
-    if (!IsWindowVisible(hwnd) && aff != 0) {
-        return TRUE;
+    if (aff != 0 && !IsWindowVisible(hwnd)) {
+        return;
     }
     if (GetWindowDisplayAffinity(hwnd, &cur) && cur == aff) {
-        return TRUE;
+        return;
     }
     /* 刚创建出来的窗口可能还没有 DWM 重定向表面，第一次 Set 会以
-       ERROR_NOT_ENOUGH_MEMORY(8) 失败；短暂等一下再试一次就能成功，
-       否则要等下一拍扫描（表现为"新窗口有半秒到两秒的裸奔窗口期"）。 */
+       ERROR_NOT_ENOUGH_MEMORY(8) 失败；短暂等一下再试一次就能成功。 */
     if (!SetWindowDisplayAffinity(hwnd, aff)) {
         DWORD err;
         Sleep(50);
         if (SetWindowDisplayAffinity(hwnd, aff)) {
             InterlockedIncrement(&g_tel_ok);
-            return TRUE;
+            return;
         }
         err = GetLastError();
         InterlockedIncrement(&g_tel_fail);
         InterlockedExchange(&g_tel_last_err, (LONG)err);
-        return TRUE;
+        return;
     }
     InterlockedIncrement(&g_tel_ok);
-    return TRUE;
+}
+
+static void jyb_apply_target(DWORD aff) {
+    HWND target;
+    AcquireSRWLockShared(&g_state_lock);
+    target = (HWND)(ULONG_PTR)g_target_hwnd;
+    ReleaseSRWLockShared(&g_state_lock);
+    if (target != NULL) {
+        jyb_apply_one(target, aff);
+    }
 }
 
 /* 只负责把守护线程从 MsgWait 里叫醒，真正的补设在循环里做 */
@@ -178,7 +191,8 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     HANDLE owner = NULL;
     HWINEVENTHOOK hook;
     DWORD last_sweep = 0;
-    DWORD aff;
+    DWORD aff = 0;
+    bool stop_all = false;
     MSG seed;
 
     if (owner_pid != 0) {
@@ -204,8 +218,13 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     for (;;) {
         DWORD waited;
         MSG msg;
+        HWND target;
 
+        AcquireSRWLockShared(&g_state_lock);
         aff = (DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0);
+        target = (HWND)(ULONG_PTR)g_target_hwnd;
+        ReleaseSRWLockShared(&g_state_lock);
+
         if (aff == 0) {
             /* 撤销请求刚到达时不要直接退出：旧线程退出与新的 JybMaintain
                并发时会把刚设好的亲和性又清掉。 */
@@ -214,12 +233,29 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
             }
             break;
         }
+        if (target == NULL || !IsWindow(target)) {
+            bool cleared = false;
+            AcquireSRWLockExclusive(&g_state_lock);
+            if ((DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0) == aff &&
+                (HWND)(ULONG_PTR)g_target_hwnd == target) {
+                InterlockedExchange(&g_want_affinity, 0);
+                g_target_hwnd = 0;
+                cleared = true;
+            }
+            ReleaseSRWLockExclusive(&g_state_lock);
+            if (cleared) {
+                jyb_tel(JYB_TEL_STOP, 0, 0, 0);
+                break;
+            }
+            continue;
+        }
         waited = MsgWaitForMultipleObjects(owner != NULL ? 1 : 0,
                                           owner != NULL ? &owner : NULL, FALSE,
                                           JYB_SWEEP_MS, QS_ALLINPUT);
         if (owner != NULL && waited == WAIT_OBJECT_0) {
             jyb_tel(JYB_TEL_OWNER_GONE, 0, 0, 0);
-            break;   /* 宿主退出：收手，并把窗口还原 */
+            stop_all = true;
+            break;   /* 宿主退出：收手，并还原唯一目标窗口 */
         }
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
@@ -234,6 +270,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
                 CloseHandle(probe);
             }
             else if (GetLastError() == ERROR_INVALID_PARAMETER) {
+                stop_all = true;
                 break;
             }
         }
@@ -241,7 +278,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
             DWORD now = GetTickCount();
             if ((DWORD)(now - last_sweep) >= JYB_MIN_GAP_MS) {
                 last_sweep = now;
-                EnumWindows(jyb_guard_enum, (LPARAM)(ULONG_PTR)aff);
+                jyb_apply_target(aff);
                 jyb_tel_flush_sweep();
             }
         }
@@ -251,14 +288,34 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     }
     /* 先释放“正在守护”标记，让退出期间到达的新 JybMaintain 能重新拉起线程。 */
     InterlockedExchange(&g_guard_started, 0);
-    if ((DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0) {
-        /* 收手时把本进程里被我们改过的窗口还原（包括隐藏窗口） */
-        EnumWindows(jyb_guard_enum, (LPARAM)0);
-        jyb_tel_flush_sweep();
-    }
-    else {
-        /* 退出前又收到了新的保护请求：不要还原，直接交给新线程继续守护 */
-        jyb_start_guard(owner_pid);
+    {
+        ULONGLONG stop_target = 0;
+        bool restart = false;
+        AcquireSRWLockExclusive(&g_state_lock);
+        {
+            LONG cur_want = (LONG)InterlockedCompareExchange(&g_want_affinity, 0, 0);
+            ULONGLONG cur_target = g_target_hwnd;
+            if (stop_all || cur_want == 0) {
+                stop_target = cur_target;
+                g_target_hwnd = 0;
+                InterlockedExchange(&g_want_affinity, 0);
+            }
+            else {
+                /* 退出前又收到了新的保护请求：不要还原，直接交给新线程继续守护 */
+                restart = true;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_state_lock);
+        if (stop_target != 0) {
+            HWND h = (HWND)(ULONG_PTR)stop_target;
+            if (IsWindow(h)) {
+                jyb_apply_one(h, 0);   /* 只还原唯一的目标窗口 */
+            }
+            jyb_tel_flush_sweep();
+        }
+        if (restart) {
+            jyb_start_guard(owner_pid);
+        }
     }
     if (owner != NULL) {
         CloseHandle(owner);
@@ -280,18 +337,40 @@ static DWORD jyb_start_guard(DWORD owner_pid) {
     return 1;
 }
 
-/* 对外的唯一入口：设置 hwnd 的亲和性，并让本进程进入/退出守护状态 */
+/* 对外的唯一入口：设置 hwnd 的亲和性，并让本进程进入/退出单窗口守护状态 */
 __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     DWORD err;
+    HWND target;
     if (args == NULL) {
         return 0xE0000001u;
     }
     if (args->hwnd == 0) {
         return 0xE0000002u;
     }
+    target = (HWND)(ULONG_PTR)args->hwnd;
     g_tel_owner = args->owner_pid;
-    if (!SetWindowDisplayAffinity((HWND)(ULONG_PTR)args->hwnd, args->affinity)) {
+    if (!SetWindowDisplayAffinity(target, args->affinity)) {
         err = GetLastError();
+        if (args->affinity != 0) {
+            /* 切换到新目标失败：不要留下旧目标继续被守护，避免宿主状态与载荷脱节 */
+            ULONGLONG old_target = 0;
+            AcquireSRWLockExclusive(&g_state_lock);
+            if (g_target_hwnd != 0 && (HWND)(ULONG_PTR)g_target_hwnd != target) {
+                old_target = g_target_hwnd;
+                g_target_hwnd = 0;
+                InterlockedExchange(&g_want_affinity, 0);
+            }
+            ReleaseSRWLockExclusive(&g_state_lock);
+            if (old_target != 0) {
+                HWND oh = (HWND)(ULONG_PTR)old_target;
+                if (IsWindow(oh)) {
+                    if (!SetWindowDisplayAffinity(oh, WDA_NONE)) {
+                        Sleep(50);
+                        SetWindowDisplayAffinity(oh, WDA_NONE);
+                    }
+                }
+            }
+        }
         jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 0, err ? err : 0xE0000003u);
         /* 失败时把 Win32 错误码带回去，0xE0000003 = 有错误码但为 0（不该发生） */
         return err ? err : 0xE0000003u;
@@ -299,16 +378,39 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 1, 0);
     if (args->affinity == 0) {
         jyb_tel(JYB_TEL_STOP, 0, 0, 0);
-        InterlockedExchange(&g_want_affinity, 0);   /* 撤销：守护线程下一拍自己退出并还原 */
+        AcquireSRWLockExclusive(&g_state_lock);
+        if ((HWND)(ULONG_PTR)g_target_hwnd == target) {
+            InterlockedExchange(&g_want_affinity, 0);   /* 撤销：守护线程下一拍自己退出并还原 */
+            g_target_hwnd = 0;
+        }
+        ReleaseSRWLockExclusive(&g_state_lock);
         return 1u;
     }
-    InterlockedExchange(&g_want_affinity, (LONG)args->affinity);
+    {
+        HWND old_target = NULL;
+        AcquireSRWLockExclusive(&g_state_lock);
+        old_target = (HWND)(ULONG_PTR)g_target_hwnd;
+        g_target_hwnd = (ULONGLONG)(ULONG_PTR)target;
+        InterlockedExchange(&g_want_affinity, (LONG)args->affinity);
+        ReleaseSRWLockExclusive(&g_state_lock);
+        /* 同进程切换目标：只把旧目标恢复为 WDA_NONE，绝不遗留两个受保护窗口。 */
+        if (old_target != NULL && old_target != target && IsWindow(old_target)) {
+            DWORD old_pid = 0;
+            GetWindowThreadProcessId(old_target, &old_pid);
+            if (old_pid == GetCurrentProcessId()) {
+                if (!SetWindowDisplayAffinity(old_target, WDA_NONE)) {
+                    Sleep(50);
+                    SetWindowDisplayAffinity(old_target, WDA_NONE);
+                }
+            }
+        }
+    }
     if (!jyb_start_guard(args->owner_pid)) {
         /* 守护起不来也不影响这一次已经写成功的亲和性 */
         return 1u;
     }
-    /* 立刻对齐一轮，别等 200ms 之后 */
-    EnumWindows(jyb_guard_enum, (LPARAM)(ULONG_PTR)args->affinity);
+    /* 立刻对齐一轮，别等 1s 之后 */
+    jyb_apply_target(args->affinity);
     jyb_tel_flush_sweep();
     return 1u;
 }

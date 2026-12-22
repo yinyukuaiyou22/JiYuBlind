@@ -51,14 +51,16 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         return 0;
     }
 
-    // 注册热键等通用控件类（必须在使用 msctls_hotkey32 控件之前调用，否则老板键热键控件无法创建）
+    // 初始化标准对话框控件
     INITCOMMONCONTROLSEX icex;
     icex.dwSize = sizeof(INITCOMMONCONTROLSEX);
-    icex.dwICC = ICC_HOTKEY_CLASS | ICC_STANDARD_CLASSES;
+    icex.dwICC = ICC_STANDARD_CLASSES;
     InitCommonControlsEx(&icex);
 
     bool ret = false;
     BOOL win_ret = 0;
+    // Status readers still share this lock. No process-wide worker or automatic restore.
+    InitializeCriticalSection(&ctx.guard.lock);
     config_load(&ctx);
     /* 尽早启动诊断层：后面任何一步失败都能留下记录（本地日志始终开启） */
     tel_init(ctx.telemetry_url, ctx.telemetry_key, ctx.telemetry_mode);
@@ -101,57 +103,14 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     }
     notify_init(&ctx);
 
-    // trick:SetWindowDisplay内部实现会检查有没有LAYERED 这样绕过去 且时机可能很重要
-    LONG_PTR curr_ex_style = GetWindowLongPtr(ctx.window_hwnd, GWL_EXSTYLE);
-    SetWindowLongPtr(ctx.window_hwnd, GWL_EXSTYLE, curr_ex_style & ~WS_EX_LAYERED);
-    SetWindowDisplayAffinity(ctx.window_hwnd, WDA_EXCLUDEFROMCAPTURE);
-    SetWindowLongPtr(ctx.window_hwnd, GWL_EXSTYLE, curr_ex_style); 
-
-    if (ctx.panel_ctx.panel_hwnd != NULL) {
-        SetWindowDisplayAffinity(ctx.panel_ctx.panel_hwnd, WDA_EXCLUDEFROMCAPTURE);
-    }
-    
+    g_ptr_ctx = &ctx;
     if (init_inject_ctx(&ctx.inject_ctx) == false) {
         out(L"初始化注入器失败", err);
         return -1;
     }
-
-    g_ptr_ctx = &ctx;
-
-    /* 亲和性对账（兜底保险）：所有阻塞注入都在它的 worker 线程里，
-       主线程只做枚举和记账，WinEvent 钩子不再直接注入 */
     if (!guard_init(&ctx)) {
         out(L"初始化对账线程失败", err);
     }
-
-    /* 自检用：JYB_TEST_HWND=<十进制窗口句柄> 时，把该窗口所属进程当成"白名单里的一项"
-       并直接开启对账，便于在没有 UI 交互的情况下验证整条链路（注入 + 守护 + 重绑） */
-    {
-        wchar_t buf[64] = { 0 };
-        bool used_test = false;
-        if (GetEnvironmentVariableW(L"JYB_TEST_HWND", buf, 64) > 0) {
-            HWND probe_hwnd = (HWND)(ULONG_PTR)_wcstoui64(buf, NULL, 10);
-            if (probe_hwnd != NULL && IsWindow(probe_hwnd)) {
-                guard_add_entry(&ctx, probe_hwnd);
-                guard_arm(&ctx, true);
-                guard_flush(&ctx, 15000);
-                used_test = true;
-            }
-        }
-        if (!used_test) {
-            guard_restore_saved(&ctx);
-        }
-    } // 为了给钩子
-
-    // 替身画面模块：放在 guard_init/恢复之后，Mode=1 时 decoy 读取 guard 白名单才安全
-    if (decoy_init(&ctx)) {
-        if (ctx.decoy.mode == 1) {
-            decoy_enable(&ctx, true);
-        }
-    }
-
-    // 注册 WinEvent 钩子：全局模式下自动保护之后新创建/显示的窗口
-    ctx.win_hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, NULL, WinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     ctx.hdc = CreateCompatibleDC(NULL);
     SelectObject(ctx.hdc, ctx.bitmap);
     POINT window_pt = { ctx.window_x,ctx.window_y };
@@ -173,7 +132,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
     diag_init(&ctx);
     update_ui_ready(&ctx);
     notify_refresh_status(&ctx);
-    
+    ShowWindow(ctx.panel_ctx.panel_hwnd, SW_SHOW);
+
     //消息循环
     MSG curr_msg;
     while (GetMessage(&curr_msg, NULL, 0, 0) > 0) {
@@ -183,5 +143,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInstance,
         }
     }
     clean_context(&ctx);
+    DeleteCriticalSection(&ctx.guard.lock);
     return 0;
 }

@@ -3,494 +3,436 @@
 #include "guard.h"
 #include "notify.h"
 #include "safety.h"
-#include "telemetry.h"
-#include "update.h"
 
-//int bitwise 说明如下
-//至少16位，msvc下32位
-//00000000000000000000000000000000
-//      zyxwvutsrqponmlkjihgfedcba
-//a:控制是不是开始了capture
+#define PANEL_MAX_LIST_WINDOWS 512
+#define PANEL_STALE_HINT L"所选窗口已关闭；已清除选择，请刷新列表。"
+#define PANEL_ARM_FAIL_HINT L"无法保护所选窗口；请刷新列表后重试。"
 
-
-
-enum {
-	f_a = 0, // 捕获
-	f_b = 1, // 是否是类名
-	f_c = 2, // 是否是白名单模式
-	f_d = 3, // 是否是透明模式
-	f_e = 4, // 是否开启老板键
-	f_f = 5, // 是否已经注册热键
-	f_g = 6, // 是否开启保存
-	f_h = 7
+struct panel_window_item {
+    HWND hwnd;
+    wchar_t title[512];
+    wchar_t app[128];
+    POINT pos;
 };
 
-LRESULT CALLBACK pic_subclass_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam){
-	struct context* ptr_ctx = (struct context*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
-	if(ptr_ctx == NULL){
-		return DefWindowProcW(hwnd, umsg, wparam, lparam);
-	}
-	switch (umsg)
-	{
-		case WM_LBUTTONDOWN: {
-			SetCapture(hwnd);
-			CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_b);
-			SendMessageW(hwnd, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.using_ico);
-			SET_BIT(ptr_ctx->panel_ctx.bitwise, f_a);
-			break;
-		}
-		case WM_MOUSEMOVE: {
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise,f_a) == 1) {
-				SetCursor(ptr_ctx->panel_ctx.using_cur);
-				POINT curr_pt;
-				GetCursorPos(&curr_pt);
-				HWND target_hwnd = WindowFromPoint(curr_pt);
-				if (target_hwnd != NULL) {
-					// 强制追溯顶级窗口
-					target_hwnd = GetAncestor(target_hwnd, GA_ROOT);
-				}
-				
-				if (target_hwnd != ptr_ctx->panel_ctx.target_window_hwnd &&
-					target_hwnd != hwnd &&
-					target_hwnd != GetParent(hwnd) && target_hwnd != NULL)
-				{
-					ptr_ctx->panel_ctx.target_window_hwnd = target_hwnd;
-					WCHAR window_text[256] = { 0 };
-					GetWindowTextW(target_hwnd, window_text, 256);
-					if (window_text[0] == L'\0') {
-						SET_BIT(ptr_ctx->panel_ctx.bitwise, f_b);
-						GetClassNameW(target_hwnd, window_text, 256);
-					}
-					else {
-						CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_b);
-					}
-					SetDlgItemTextW(GetParent(hwnd), IDC_WHITELIST_INPUT_BOX, window_text);
-				}
-			}
-			break;
-		}
-		case WM_LBUTTONUP: {
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_a) == 1) {
-				SetCursor(ptr_ctx->panel_ctx.normal_cur);
-				ReleaseCapture();
-				SendMessageW(hwnd, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.pending_ico);
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_a);
-			}
-			break;
-		}
-		case WM_CAPTURECHANGED: {
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_a) == 1) {
-				SetCursor(ptr_ctx->panel_ctx.normal_cur);
-				SendMessageW(hwnd, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.pending_ico);
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_a);
-			}
-			break;
-		}
-	}
-	if(hwnd != 0)
-		return CallWindowProcW(ptr_ctx->panel_ctx.prev_picture_box_proc, hwnd, umsg, wparam, lparam);
-	return 0;
+struct panel_list_collect {
+    struct panel_window_item* items;
+    int count;
+    int cap;
+};
+
+static bool g_stale_selection_hint = false;
+
+static void panel_window_app_name(HWND hwnd, wchar_t* out, size_t cap) {
+    DWORD pid = 0;
+    if (out == NULL || cap == 0) return;
+    out[0] = L'\0';
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == 0) return;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == NULL) return;
+    wchar_t path[MAX_PATH];
+    DWORD n = (DWORD)(sizeof(path) / sizeof(path[0]));
+    if (QueryFullProcessImageNameW(proc, 0, path, &n) && n > 0) {
+        const wchar_t* base = path;
+        for (const wchar_t* p = path; *p != L'\0'; p++) {
+            if (*p == L'\\' || *p == L'/') base = p + 1;
+        }
+        if (*base != L'\0') StringCchCopyW(out, cap, base);
+    }
+    CloseHandle(proc);
 }
 
-DWORD WINAPI apply_inject_worker_thread(LPVOID lpParam) {
-	struct inject_task* task = (struct inject_task*)lpParam;
-	if (task == NULL) return 0;
-
-	if (task->remove_global) {
-		EnumWindows(enum_windows_proc_remove, (LPARAM)task->main_ctx);
-	}
-	else {
-		for (int i = 0; i < task->remove_count; i++) {
-			if (task->hwnd_to_remove[i] != NULL) {
-				remove_anti_capture(task->hwnd_to_remove[i], task->main_ctx);
-			}
-		}
-	}
-	/* 记账交给 guard：白名单按进程存，之后新窗口/进程重启都由它自动重绑 */
-	guard_clear_entries(task->main_ctx);
-	if (task->is_global_mode) {
-		guard_sync_saved_entries(task->main_ctx, true);
-		guard_arm(task->main_ctx, true);
-	}
-	else {
-		for (int i = 0; i < task->add_count; i++) {
-			if (task->hwnd_to_add[i] != NULL) {
-				guard_add_entry(task->main_ctx, task->hwnd_to_add[i]);
-			}
-		}
-		guard_sync_saved_entries(task->main_ctx, false);
-		guard_arm(task->main_ctx, true);
-	}
-	guard_flush(task->main_ctx, 20000);   /* 首轮下发做完再放开按钮 */
-	PostMessageW(task->main_ctx->panel_ctx.panel_hwnd, WM_INJECT_FINISHED, 0, 0);
-	free(task);
-	return 0;
+static void panel_window_base(const struct panel_window_item* item, wchar_t* out, size_t cap) {
+    const wchar_t* app = item->app[0] != L'\0' ? item->app : L"未知应用";
+    StringCchPrintfW(out, cap, L"[%ls · 位置 %ld,%ld]",
+                     app, (long)item->pos.x, (long)item->pos.y);
 }
 
-INT_PTR CALLBACK dlg_proc(HWND hwnd, UINT umsg, WPARAM wparam, LPARAM lparam) {
-	switch (umsg) {
-	case WM_INITDIALOG: {
-		//初始化
-		struct context* ptr_ctx = (struct context*)lparam;
-		if (ptr_ctx != NULL) {
-			SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)ptr_ctx);
-			HMODULE curr_module = GetModuleHandleW(NULL);
-			if (curr_module == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			ptr_ctx->panel_ctx.pending_ico = LoadIconW(curr_module, MAKEINTRESOURCEW(IDI_ICON_PENDING));
-			ptr_ctx->panel_ctx.using_ico = LoadIconW(curr_module, MAKEINTRESOURCEW(IDI_ICON_USING));
-			ptr_ctx->panel_ctx.normal_cur = LoadCursorW(NULL, MAKEINTRESOURCEW(IDC_ARROW));
-			ptr_ctx->panel_ctx.using_cur = LoadCursorW(curr_module, MAKEINTRESOURCEW(IDC_CURSOR_USING));
-			if (ptr_ctx->panel_ctx.pending_ico == NULL || ptr_ctx->panel_ctx.using_ico == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			if (ptr_ctx->panel_ctx.normal_cur == NULL || ptr_ctx->panel_ctx.using_cur == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			HWND picture_box_handle = GetDlgItem(hwnd, IDC_FIND_BOX);
-			if (picture_box_handle == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			// 从配置文件恢复界面状态
-			CheckDlgButton(hwnd, IDC_WHITELIST_RAD, CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0 ? BST_CHECKED : BST_UNCHECKED);
-			CheckDlgButton(hwnd, IDC_ALL_WINDOW, CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0 ? BST_UNCHECKED : BST_CHECKED);
-			CheckDlgButton(hwnd, IDC_TRANSPARENT_RAD, CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_d) != 0 ? BST_CHECKED : BST_UNCHECKED);
-			CheckDlgButton(hwnd, IDC_BLACK_RAD, CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_d) != 0 ? BST_UNCHECKED : BST_CHECKED);
-			CheckDlgButton(hwnd, IDC_ENABLE_BOSS_KEY, CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_e) != 0 ? BST_CHECKED : BST_UNCHECKED);
-			SendDlgItemMessageW(hwnd, IDC_HOTKEY_BOSS, HKM_SETHOTKEY, ptr_ctx->panel_ctx.hotkey, 0);
-			SetDlgItemTextW(hwnd, IDC_BG_PATH, ptr_ctx->background_path);
-			SetDlgItemInt(hwnd, IDC_BG_SCALE, ptr_ctx->scale_percent, FALSE);
-			SendDlgItemMessageW(hwnd, IDC_FIND_BOX, STM_SETIMAGE, (WPARAM)IMAGE_ICON, (LPARAM)ptr_ctx->panel_ctx.pending_ico);
-			SetWindowLongPtrW(picture_box_handle, GWLP_USERDATA, (LONG_PTR)ptr_ctx);
-			ptr_ctx->panel_ctx.prev_picture_box_proc = (WNDPROC)SetWindowLongPtr(picture_box_handle, GWLP_WNDPROC, (LONG_PTR)pic_subclass_proc);
-			CheckDlgButton(hwnd, IDC_AUTOSTART, ptr_ctx->autostart ? BST_CHECKED : BST_UNCHECKED);
-			CheckDlgButton(hwnd, IDC_PREVENT_SLEEP, ptr_ctx->prevent_sleep ? BST_CHECKED : BST_UNCHECKED);
-			CheckDlgButton(hwnd, IDC_AUTO_RESTORE, ptr_ctx->auto_restore ? BST_CHECKED : BST_UNCHECKED);
-			SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)ptr_ctx->diag_interval_min, FALSE);
-			SetDlgItemTextW(hwnd, IDC_VERSION_TEXT, L"版本 v" JYB_VERSION_WSTR);
-		}
-		return (INT_PTR)TRUE;
-		break;
-	}
-	case WM_COMMAND: {
-		struct context* ptr_ctx = (struct context*)GetWindowLongPtr(hwnd, GWLP_USERDATA);
-		if (ptr_ctx == NULL) {
-			return (INT_PTR)FALSE;
-		}
-		switch (LOWORD(wparam)) {
-		case IDC_ADD_MANUAL: {
-			
-			if (IsWindow(ptr_ctx->panel_ctx.target_window_hwnd)) {
-				wchar_t text_window[256] = { 0 };
-				if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_b) == 1) { // 类名
-					GetClassNameW(ptr_ctx->panel_ctx.target_window_hwnd, text_window, 256);
-				}
-				else {
-					GetWindowTextW(ptr_ctx->panel_ctx.target_window_hwnd,text_window,256);
-				}
-				HWND list_box_handle = GetDlgItem(hwnd, IDC_WHITELIST_LIST);
-				if (list_box_handle == NULL) {
-					return (INT_PTR)FALSE;
-				}
-				bool is_exist = false;
-				LRESULT cnt_elems = SendMessageW(list_box_handle, LB_GETCOUNT, 0, 0);
-				for (int i = 0; i < cnt_elems; i++) {
-					HWND curr_hwnd = (HWND)SendMessageW(list_box_handle, LB_GETITEMDATA, i, 0);
-					if (ptr_ctx->panel_ctx.target_window_hwnd == curr_hwnd) {
-						is_exist = true;
-						break;
-					}
-				}
-				if (is_exist == false) {
-					LRESULT idx = SendMessageW(list_box_handle, LB_ADDSTRING, 0, (LPARAM)text_window);
-					if (idx != LB_ERR) {
-						SendMessageW(list_box_handle, LB_SETITEMDATA, idx, (LPARAM)ptr_ctx->panel_ctx.target_window_hwnd);
-					}
-				}
-			}
-			break;
-		}
-		case IDC_REMOVE_MANUAL: {
-			HWND list_box_handle = GetDlgItem(hwnd, IDC_WHITELIST_LIST);
-			if (list_box_handle == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			LRESULT sel_idx = SendMessageW(list_box_handle, LB_GETCURSEL, 0, 0);
-			if (sel_idx != LB_ERR) {
-				SendMessage(list_box_handle, LB_DELETESTRING, sel_idx, 0);
-			}
-			break;
-		}
-		case IDC_APPLY_CHANGE: {
-			if (ptr_ctx == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			if (ptr_ctx->panel_ctx.is_boss_key_hidden) {
-				ptr_ctx->panel_ctx.is_boss_key_hidden = false;
-				if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0) { // 如果旧状态是白名单
-					int n_entry = guard_count(ptr_ctx);
-					for (int i = 0; i < n_entry; i++) {
-						HWND target_hwnd = guard_hwnd_at(ptr_ctx, i);
-						if (target_hwnd != NULL && IsWindow(target_hwnd)) {
-							ShowWindow(target_hwnd, SW_SHOW);
-						}
-					}
-				}
-			}
-			bool old_was_global = (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) == 0);
-			if (IsDlgButtonChecked(hwnd, IDC_WHITELIST_RAD) == BST_CHECKED) {
-				SET_BIT(ptr_ctx->panel_ctx.bitwise, f_c); // 白名单
-			}
-			else {
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_c);
-			}
-			if (IsDlgButtonChecked(hwnd, IDC_TRANSPARENT_RAD) == BST_CHECKED) {
-				SET_BIT(ptr_ctx->panel_ctx.bitwise, f_d); // 穿透
-			}
-			else {
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_d);
-			}
-			if (IsDlgButtonChecked(hwnd, IDC_ENABLE_BOSS_KEY) == BST_CHECKED) {
-				SET_BIT(ptr_ctx->panel_ctx.bitwise, f_e); // 老板键
-				//处理热键
-				HWND hwnd_hot_key = GetDlgItem(hwnd, IDC_HOTKEY_BOSS);
-				if (hwnd_hot_key == NULL) {
-					return FALSE;
-				}
-				LRESULT result = SendMessageW(hwnd_hot_key, HKM_GETHOTKEY, 0, 0);
-				ptr_ctx->panel_ctx.hotkey = LOWORD(result); // 低16
-				ptr_ctx->panel_ctx.virtual_code = LOBYTE(result); // 虚拟键码
-				ptr_ctx->panel_ctx.modifiers = HIBYTE(result); // 修饰
-				if (ptr_ctx->panel_ctx.virtual_code == VK_F12) {
-					if (ptr_ctx->panel_ctx.modifiers == 0 || ptr_ctx->panel_ctx.modifiers == HOTKEYF_SHIFT) {
-						MessageBox(hwnd, L"F12和Shift+F12系统保留，无法注册", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
-						return FALSE; // 不往下执行逻辑
-					}
-				}
-				// Ctrl+F12 等组合可正常注册，继续往下执行
-				if (ptr_ctx->panel_ctx.virtual_code == 0 && ptr_ctx->panel_ctx.modifiers == 0) {
-					MessageBox(hwnd, L"没有设置热键，默认关闭老板键", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
-					CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_e);
-					if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_f) == 1) { // 之前设置了
-						CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_f);
-						UnregisterHotKey(ptr_ctx->window_hwnd, HOTKEY_ID);
-					}
-				}
-				BYTE mod = ptr_ctx->panel_ctx.modifiers;
-				UINT mod_reg = 0;
-				if (mod & HOTKEYF_ALT) {
-					mod_reg |= MOD_ALT;
-				}
-				if (mod & HOTKEYF_CONTROL) {
-					mod_reg |= MOD_CONTROL;
-				}
-				if (mod & HOTKEYF_SHIFT) {
-					mod_reg |= MOD_SHIFT;
-				}
-				if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_f) == 1){ // 先卸载
-					CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_f);
-					UnregisterHotKey(ptr_ctx->window_hwnd, HOTKEY_ID);
-				}
-				if (RegisterHotKey(ptr_ctx->window_hwnd, HOTKEY_ID, mod_reg, ptr_ctx->panel_ctx.virtual_code)) {
-					SET_BIT(ptr_ctx->panel_ctx.bitwise, f_f); // 设置了热键
-				}
-				ptr_ctx->panel_ctx.mod_reg = mod_reg;
-			}
-			else {
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_e);
-			}
+static INT_PTR CALLBACK preferences(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    struct context* ctx = (struct context*)GetWindowLongPtrW(dlg, DWLP_USER);
+    if (msg == WM_INITDIALOG) {
+        ctx = (struct context*)lp;
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        CheckDlgButton(dlg, IDC_AUTOSTART, ctx->autostart ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemInt(dlg, IDC_DIAG_INTERVAL, ctx->diag_interval_min, FALSE);
+        SetDlgItemInt(dlg, IDC_BG_SCALE, ctx->scale_percent, FALSE);
+        SetDlgItemTextW(dlg, IDC_BG_PATH, ctx->background_path);
+        return TRUE;
+    }
+    if (msg != WM_COMMAND || !ctx) return FALSE;
+    wchar_t file[MAX_PATH] = {0};
+    switch (LOWORD(wp)) {
+    case IDCANCEL:
+        EndDialog(dlg, IDCANCEL);
+        return TRUE;
+    case IDC_DIAG_UPLOAD_NOW:
+        SendMessageW(ctx->window_hwnd, WM_COMMAND, ID_DIAG_UPLOAD_NOW, 0);
+        return TRUE;
+    case IDC_BG_CHOOSE: {
+        OPENFILENAMEW ofn = {0};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = dlg;
+        ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga\0所有文件\0*.*\0";
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (GetOpenFileNameW(&ofn)) SetDlgItemTextW(dlg, IDC_BG_PATH, file);
+        return TRUE;
+    }
+    case IDC_BG_PREVIEW:
+    case IDOK: {
+        BOOL valid;
+        UINT scale = GetDlgItemInt(dlg, IDC_BG_SCALE, &valid, FALSE);
+        if (!valid || scale < 5 || scale > 1000) {
+            MessageBoxW(dlg, L"缩放比例应为 5% 至 1000%。", L"背景", MB_ICONWARNING);
+            return TRUE;
+        }
+        GetDlgItemTextW(dlg, IDC_BG_PATH, file, MAX_PATH);
+        if (LOWORD(wp) == IDC_BG_PREVIEW) {
+            show_preview_window(file, scale);
+            return TRUE;
+        }
+        UINT interval = GetDlgItemInt(dlg, IDC_DIAG_INTERVAL, &valid, FALSE);
+        if (!valid || (interval && interval < 5) || interval > 1440) {
+            MessageBoxW(dlg, L"请输入 5 至 1440 分钟，或输入 0 关闭自动上传。", L"诊断", MB_ICONWARNING);
+            return TRUE;
+        }
+        bool background_changed = ctx->scale_percent != (int)scale || wcscmp(ctx->background_path, file);
+        if (background_changed) {
+            ctx->scale_percent = scale;
+            StringCchCopyW(ctx->background_path, MAX_PATH, file);
+            if (!rebuild_background(ctx)) {
+                MessageBoxW(dlg, L"无法加载背景，请重新选择图片。", L"背景", MB_ICONWARNING);
+                return TRUE;
+            }
+        }
+        ctx->autostart = IsDlgButtonChecked(dlg, IDC_AUTOSTART) == BST_CHECKED;
+        ctx->diag_interval_min = interval;
+        if (!config_save_preferences(ctx)) {
+            // config_save_preferences restored the committed fields, but not the bitmap.
+            bool restored = !background_changed || rebuild_background(ctx);
+            MessageBoxW(dlg, restored ? L"未能全部写入配置文件。请检查文件权限后重试。"
+                                      : L"未能全部写入配置文件，原背景也未能恢复。请重新选择背景后重试。",
+                        L"偏好设置", MB_ICONWARNING);
+            return TRUE;
+        }
+        diag_reschedule(ctx);
+        if (!safety_autostart_apply(ctx, ctx->autostart != 0)) {
+            MessageBoxW(dlg, L"偏好设置已保存，但未能更改开机自启动。请检查系统权限后重试。",
+                        L"偏好设置", MB_ICONWARNING);
+        }
+        EndDialog(dlg, IDOK);
+        return TRUE;
+    }
+    }
+    return FALSE;
+}
 
-			if (IsDlgButtonChecked(hwnd, IDC_SAVE_CFG) == BST_CHECKED) {
-				SET_BIT(ptr_ctx->panel_ctx.bitwise, f_h); // 开启保存
-			}
-			else {
-				CLEAR_BIT(ptr_ctx->panel_ctx.bitwise, f_h);
-			}
+// Local preview only. Do not store titles, log them or resolve a process rule.
+static BOOL CALLBACK list_window(HWND window, LPARAM arg) {
+    struct panel_list_collect* c = (struct panel_list_collect*)arg;
+    DWORD pid = 0;
+    if (c == NULL || c->items == NULL || c->count >= c->cap) return TRUE;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == GetCurrentProcessId() || !IsWindowVisible(window) ||
+        (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return TRUE;
+    struct panel_window_item* item = &c->items[c->count];
+    int len = GetWindowTextW(window, item->title, ARRAYSIZE(item->title));
+    if (len) {
+        item->hwnd = window;
+        panel_window_app_name(window, item->app, ARRAYSIZE(item->app));
+        RECT rect;
+        if (GetWindowRect(window, &rect)) {
+            item->pos.x = rect.left;
+            item->pos.y = rect.top;
+        }
+        else {
+            item->pos.x = 0;
+            item->pos.y = 0;
+        }
+        c->count++;
+    }
+    return TRUE;
+}
 
-			/* 新版保险/提醒设置（动态控件） */
-			ptr_ctx->autostart = IsDlgButtonChecked(hwnd, IDC_AUTOSTART) == BST_CHECKED ? 1 : 0;
-			ptr_ctx->prevent_sleep = IsDlgButtonChecked(hwnd, IDC_PREVENT_SLEEP) == BST_CHECKED ? 1 : 0;
-			ptr_ctx->auto_restore = IsDlgButtonChecked(hwnd, IDC_AUTO_RESTORE) == BST_CHECKED ? 1 : 0;
-			{
-				BOOL translated_diag = FALSE;
-				int diag_min = (int)GetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, &translated_diag, FALSE);
-				if (!translated_diag) diag_min = 120;
-				if (diag_min < 0) diag_min = 0;
-				if (diag_min > 0 && diag_min < 5) diag_min = 5;
-				if (diag_min > 1440) diag_min = 1440;
-				ptr_ctx->diag_interval_min = diag_min;
-				SetDlgItemInt(hwnd, IDC_DIAG_INTERVAL, (UINT)diag_min, FALSE);
-			}
-			safety_autostart_apply(ptr_ctx, ptr_ctx->autostart != 0);
-			safety_update_power(ptr_ctx);
-			diag_reschedule(ptr_ctx);
-			config_save(ptr_ctx); // 新设置立即持久化（含旧保存开关语义）
-			HWND dlg_hwnd = ptr_ctx->panel_ctx.panel_hwnd;
-			HWND list_box_handle = GetDlgItem(dlg_hwnd, IDC_WHITELIST_LIST);
-			if (list_box_handle == NULL) {
-				return (INT_PTR)FALSE;
-			}
-			LRESULT cnt_elems = SendMessageW(list_box_handle, LB_GETCOUNT, 0, 0);
-			if (cnt_elems > 128) {
-				MessageBoxW(hwnd, L"超过了白名单最大上限（128)", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
-				return (INT_PTR)FALSE;
-			}
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0 && cnt_elems == 0) {
-				if (MessageBoxW(hwnd,
-					L"当前是白名单模式但白名单为空。\n应用后不会保护任何窗口，确定继续吗？",
-					L"JiYuBlind - 确认", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SYSTEMMODAL) != IDYES) {
-					return (INT_PTR)FALSE;
-				}
-			}
+static HWND selected_window(HWND dlg) {
+    HWND list = GetDlgItem(dlg, IDC_WINDOWS);
+    LRESULT idx = SendMessageW(list, LB_GETCURSEL, 0, 0);
+    if (idx == LB_ERR) return NULL;
+    return (HWND)SendMessageW(list, LB_GETITEMDATA, (WPARAM)idx, 0);
+}
 
-			// 动态分配任务结构体（防止线程跑的时候栈内存失效）
-			struct inject_task* task = (struct inject_task*)malloc(sizeof(struct inject_task));
-			if (task == 0) {
-				MessageBoxW(hwnd, L"内存不足，无法应用设置", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
-				return (INT_PTR)FALSE;
-			}
-			memset(task, 0, sizeof(struct inject_task));
-			task->main_ctx = ptr_ctx;
-			if (old_was_global) {
-				task->remove_global = true; // 告诉线程：去全局卸载
-			}
-			else {
-				int n_entry = guard_count(ptr_ctx);
-				task->remove_global = false;
-				for (int i = 0; i < n_entry && task->remove_count < 256; i++) {
-					HWND target_hwnd = guard_hwnd_at(ptr_ctx, i);
-					if (target_hwnd != NULL) {
-						task->hwnd_to_remove[task->remove_count++] = target_hwnd;
-					}
-				}
-			}
+static void ensure_valid_panel_focus(HWND dlg) {
+    HWND focus = GetFocus();
+    if (!focus || !IsChild(dlg, focus) ||
+        !IsWindowVisible(focus) || !IsWindowEnabled(focus)) {
+        HWND first = GetDlgItem(dlg, IDC_REFRESH);
+        if (first) PostMessageW(dlg, WM_NEXTDLGCTL, (WPARAM)first, TRUE);
+    }
+}
 
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_c) != 0) {
-				// 白名单模式
-				task->is_global_mode = false;
-				for (int i = 0; i < cnt_elems && task->add_count < 256; i++) {
-					HWND curr_hwnd = (HWND)SendMessageW(list_box_handle, LB_GETITEMDATA, i, 0);
-					task->hwnd_to_add[task->add_count++] = curr_hwnd;
-				}
-			}
-			else {
-				// 全局模式
-				task->is_global_mode = true;
-			}
+static void update_apply_state(HWND dlg, struct context* ctx) {
+    HWND list = GetDlgItem(dlg, IDC_WINDOWS);
+    HWND apply = GetDlgItem(dlg, IDC_APPLY_CHANGE);
+    int count = (int)SendMessageW(list, LB_GETCOUNT, 0, 0);
+    HWND selected = selected_window(dlg);
+    bool stale = false;
 
-			/* 校验和任务准备都完成后再禁用按钮；任何早退都不能把界面留在禁用状态 */
-			EnableWindow(GetDlgItem(hwnd, IDC_APPLY_CHANGE), FALSE);
-			EnableWindow(GetDlgItem(hwnd, IDC_ADD_MANUAL), FALSE);
-			EnableWindow(GetDlgItem(hwnd, IDC_REMOVE_MANUAL), FALSE);
+    if (selected != NULL && !IsWindow(selected)) {
+        SendMessageW(list, LB_SETCURSEL, (WPARAM)-1, 0);
+        selected = NULL;
+        stale = true;
+        g_stale_selection_hint = true;
+    }
+    if (ctx != NULL) notify_set_selection(ctx, selected);
 
-			// 启动后台线程执行注入
-			HANDLE hThread = CreateThread(NULL, 0, apply_inject_worker_thread, task, 0, NULL);
-			if (hThread) {
-				if (ptr_ctx->panel_ctx.apply_thread != NULL) {
-					CloseHandle(ptr_ctx->panel_ctx.apply_thread);
-				}
-				ptr_ctx->panel_ctx.apply_thread = hThread;
-			}
-			else {
-				free(task);
-				EnableWindow(GetDlgItem(hwnd, IDC_APPLY_CHANGE), TRUE);
-				EnableWindow(GetDlgItem(hwnd, IDC_ADD_MANUAL), TRUE);
-				EnableWindow(GetDlgItem(hwnd, IDC_REMOVE_MANUAL), TRUE);
-			}
-			break;
-		}
-		case IDC_CHECK_UPDATE: {
-			if (ptr_ctx != NULL) {
-				update_trigger_check(ptr_ctx);
-				notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在检查更新…", NIIF_INFO);
-			}
-			break;
-		}
-		case IDC_DIAG_UPLOAD_NOW: {
-			if (ptr_ctx != NULL) {
-				diag_trigger_now(ptr_ctx);
-				notify_balloon_async(ptr_ctx, L"JiYuBlind", L"正在上传诊断包…", NIIF_INFO);
-			}
-			break;
-		}
-		case IDC_BG_CHOOSE: {
-			OPENFILENAMEW ofn = { 0 };
-			wchar_t file[MAX_PATH] = { 0 };
-			ofn.lStructSize = sizeof(ofn);
-			ofn.hwndOwner = hwnd;
-			ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tga\0所有文件\0*.*\0";
-			ofn.lpstrFile = file;
-			ofn.nMaxFile = MAX_PATH;
-			ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-			if (GetOpenFileNameW(&ofn)) {
-				StringCchCopyW(ptr_ctx->background_path, MAX_PATH, file);
-				SetDlgItemTextW(hwnd, IDC_BG_PATH, ptr_ctx->background_path);
-			}
-			break;
-		}
-		case IDC_BG_APPLY: {
-			wchar_t path[MAX_PATH] = { 0 };
-			GetDlgItemTextW(hwnd, IDC_BG_PATH, path, MAX_PATH);
-			BOOL translated = FALSE;
-			int scale = (int)GetDlgItemInt(hwnd, IDC_BG_SCALE, &translated, FALSE);
-			if (!translated || scale < 5 || scale > 1000) {
-				scale = 100;
-			}
-			StringCchCopyW(ptr_ctx->background_path, MAX_PATH, path);
-			ptr_ctx->scale_percent = scale;
-			bool ok = rebuild_background(ptr_ctx);
-			SetDlgItemTextW(hwnd, IDC_BG_PATH, ptr_ctx->background_path);
-			SetDlgItemInt(hwnd, IDC_BG_SCALE, ptr_ctx->scale_percent, FALSE);
-			if (!ok) {
-				MessageBoxW(hwnd, L"应用背景失败", L"JiYuBlind", MB_SYSTEMMODAL | MB_ICONWARNING);
-			}
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_h) == 1) {
-				config_save(ptr_ctx);
-			}
-			break;
-		}
-		case IDC_BG_PREVIEW: {
-			wchar_t path[MAX_PATH] = { 0 };
-			GetDlgItemTextW(hwnd, IDC_BG_PATH, path, MAX_PATH);
-			BOOL translated = FALSE;
-			int scale = (int)GetDlgItemInt(hwnd, IDC_BG_SCALE, &translated, FALSE);
-			if (!translated || scale < 5 || scale > 1000) {
-				scale = 100;
-			}
-			show_preview_window(path, scale);
-			break;
-		}
-		}
-		return (INT_PTR)TRUE;
-	}
-	case WM_INJECT_FINISHED: {
-		EnableWindow(GetDlgItem(hwnd, IDC_APPLY_CHANGE), TRUE);
-		EnableWindow(GetDlgItem(hwnd, IDC_ADD_MANUAL), TRUE);
-		EnableWindow(GetDlgItem(hwnd, IDC_REMOVE_MANUAL), TRUE);
-		{
-			struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-			if (ptr_ctx != NULL) {
-				notify_refresh_status_async(ptr_ctx);
-			}
-		}
-		return (INT_PTR)TRUE;
-	}
-	case WM_CLOSE: {
-		ShowWindow(hwnd, SW_HIDE);
-		return (INT_PTR)TRUE; // 说明处理完了
-	}
-	case WM_DESTROY: {
-		struct context* ptr_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
-		if (ptr_ctx != NULL) {
-			guard_remove_all(ptr_ctx);
-			if (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, f_f) == 1) {
-				UnregisterHotKey(ptr_ctx->window_hwnd, HOTKEY_ID);
-			}
-		}
-		PostQuitMessage(0);
-		break;
-	}
-	}
-	return (INT_PTR)FALSE;
+    if (count <= 0) {
+        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"暂无可选窗口。打开窗口后，请刷新列表。");
+        EnableWindow(apply, FALSE);
+        SetWindowTextW(apply, L"应用");
+        InvalidateRect(apply, NULL, TRUE);
+        if (stale) ensure_valid_panel_focus(dlg);
+        return;
+    }
+    if (selected == NULL) {
+        SetDlgItemTextW(dlg, IDC_SCOPE_HINT,
+                        (stale || g_stale_selection_hint) ? PANEL_STALE_HINT
+            : L"选择一个窗口，仅保护该窗口；其他窗口不受影响。");
+        EnableWindow(apply, FALSE);
+        SetWindowTextW(apply, L"应用");
+        InvalidateRect(apply, NULL, TRUE);
+        if (stale) ensure_valid_panel_focus(dlg);
+        return;
+    }
+    g_stale_selection_hint = false;
+    EnableWindow(apply, TRUE);
+    struct notify_view view;
+    notify_get_view(ctx, selected, &view);
+    if (view.selected_is_effective || view.selected_is_pending) {
+        if (view.stop_failed) {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"停止失败，请重试；当前仍在保护此窗口。");
+        }
+        else if (view.stop_pending) {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在停止保护，请稍候…");
+        }
+        else if (view.selected_is_effective) {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在保护此窗口；再次点击可取消。");
+        }
+        else {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在应用保护，请稍候；再次点击可取消。");
+        }
+        SetWindowTextW(apply, L"取消保护");
+    }
+    else if (view.selected_failed) {
+        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, view.failure_detail);
+        SetWindowTextW(apply, L"应用");
+    }
+    else {
+        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"点击“应用”仅保护此窗口；其他窗口不受影响。");
+        SetWindowTextW(apply, L"应用");
+    }
+    InvalidateRect(apply, NULL, TRUE);
+}
+
+static void refresh_list(HWND dlg, struct context* ctx) {
+    HWND list = GetDlgItem(dlg, IDC_WINDOWS);
+    g_stale_selection_hint = false;
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    SendMessageW(list, LB_SETHORIZONTALEXTENT, 0, 0);
+    struct panel_list_collect c;
+    ZeroMemory(&c, sizeof(c));
+    c.cap = PANEL_MAX_LIST_WINDOWS;
+    c.items = (struct panel_window_item*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+                                                   sizeof(*c.items) * (size_t)c.cap);
+    if (c.items != NULL) {
+        EnumWindows(list_window, (LPARAM)&c);
+        for (int i = 0; i < c.count; i++) {
+            const struct panel_window_item* item = &c.items[i];
+            int title_count = 0;
+            for (int j = 0; j < c.count; j++) {
+                if (wcscmp(c.items[j].title, item->title) == 0) title_count++;
+            }
+            wchar_t label[1024];
+            if (title_count <= 1) {
+                StringCchCopyW(label, ARRAYSIZE(label), item->title);
+            }
+            else {
+                wchar_t base[256];
+                panel_window_base(item, base, ARRAYSIZE(base));
+                int base_count = 0;
+                for (int j = 0; j < c.count; j++) {
+                    if (wcscmp(c.items[j].title, item->title) != 0) continue;
+                    wchar_t other[256];
+                    panel_window_base(&c.items[j], other, ARRAYSIZE(other));
+                    if (wcscmp(other, base) == 0) base_count++;
+                }
+                if (base_count > 1) {
+                    StringCchPrintfW(label, ARRAYSIZE(label), L"%ls · 列表 #%d %ls",
+                                     base, i + 1, item->title);
+                }
+                else {
+                    StringCchPrintfW(label, ARRAYSIZE(label), L"%ls %ls", base, item->title);
+                }
+            }
+            LRESULT idx = SendMessageW(list, LB_ADDSTRING, 0, (LPARAM)label);
+            if (idx >= 0) {
+                /* 只在本机列表项数据里保存 HWND；不持久化、不写日志/遥测。 */
+                SendMessageW(list, LB_SETITEMDATA, (WPARAM)idx, (LPARAM)item->hwnd);
+                HDC dc = GetDC(list);
+                if (!dc) continue;
+                HFONT old = SelectObject(dc, (HFONT)SendMessageW(list, WM_GETFONT, 0, 0));
+                SIZE size;
+                if (GetTextExtentPoint32W(dc, label, (int)wcslen(label), &size) &&
+                    size.cx + 12 > SendMessageW(list, LB_GETHORIZONTALEXTENT, 0, 0))
+                    SendMessageW(list, LB_SETHORIZONTALEXTENT, size.cx + 12, 0);
+                SelectObject(dc, old);
+                ReleaseDC(list, dc);
+            }
+        }
+        HeapFree(GetProcessHeap(), 0, c.items);
+    }
+    update_apply_state(dlg, ctx);
+}
+
+static void draw_button(const DRAWITEMSTRUCT* item) {
+    HDC dc = item->hDC;
+    RECT r = item->rcItem;
+    bool disabled = (item->itemState & ODS_DISABLED) != 0;
+    bool primary = item->CtlID == IDC_REFRESH;
+    int saved = SaveDC(dc);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, disabled ? RGB(235,238,243) :
+        (item->itemState & ODS_SELECTED) ? RGB(29,73,173) :
+        primary ? RGB(35,94,210) : RGB(233,241,255));
+    int radius = (r.bottom - r.top) / 2;
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius, radius);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? RGB(98,109,126) :
+        (primary || (item->itemState & ODS_SELECTED)) ? RGB(255,255,255) : RGB(28,77,169));
+    wchar_t text[64];
+    GetWindowTextW(item->hwndItem, text, ARRAYSIZE(text));
+    DrawTextW(dc, text, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    if (item->itemState & ODS_FOCUS) {
+        InflateRect(&r, -4, -4);
+        DrawFocusRect(dc, &r);
+    }
+    RestoreDC(dc, saved);
+}
+
+INT_PTR CALLBACK dlg_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
+    struct context* ctx = (struct context*)GetWindowLongPtrW(dlg, DWLP_USER);
+    switch (msg) {
+    case WM_INITDIALOG: {
+        ctx = (struct context*)lp;
+        SetWindowLongPtrW(dlg, DWLP_USER, lp);
+        ctx->panel_ctx.pending_ico = LoadIconW(ctx->instance, MAKEINTRESOURCEW(IDI_ICON_PENDING));
+        SendMessageW(dlg, WM_SETICON, ICON_SMALL, (LPARAM)ctx->panel_ctx.pending_ico);
+        LOGFONTW font;
+        if (GetObjectW((HFONT)SendMessageW(dlg, WM_GETFONT, 0, 0), sizeof(font), &font)) {
+            font.lfHeight = font.lfHeight * 3 / 2;
+            font.lfWeight = FW_BOLD;
+            HFONT heading = CreateFontIndirectW(&font);
+            if (heading) SendDlgItemMessageW(dlg, IDC_TITLE, WM_SETFONT, (WPARAM)heading, FALSE);
+        }
+        EnableWindow(GetDlgItem(dlg, IDC_APPLY_CHANGE), FALSE);
+        SetWindowTextW(GetDlgItem(dlg, IDC_APPLY_CHANGE), L"应用");
+        return TRUE;
+    }
+    case WM_SHOWWINDOW:
+        if (wp && ctx) {
+            refresh_list(dlg, ctx);
+            if (ctx->show_pause_notice) {
+                SetDlgItemTextW(dlg, IDC_MIGRATION, L"旧规则已暂停，其他设置已保留。");
+                WritePrivateProfileStringW(L"Guard", L"PauseNoticeSeen", L"1", ctx->preferences_path);
+                ctx->show_pause_notice = false;
+            }
+            notify_refresh_status(ctx);
+            ensure_valid_panel_focus(dlg);
+        }
+        return FALSE;
+    case WM_CTLCOLORDLG:
+        return (INT_PTR)GetStockObject(WHITE_BRUSH);
+    case WM_CTLCOLORSTATIC:
+        SetBkMode((HDC)wp, TRANSPARENT);
+        SetTextColor((HDC)wp, GetDlgCtrlID((HWND)lp) == IDC_SCOPE_HINT
+            ? RGB(28,77,169) : RGB(37,49,70));
+        return (INT_PTR)GetStockObject(WHITE_BRUSH);
+    case WM_DRAWITEM:
+        draw_button((const DRAWITEMSTRUCT*)lp);
+        return TRUE;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDC_WINDOWS:
+            if (HIWORD(wp) == LBN_SELCHANGE) {
+                g_stale_selection_hint = false;
+                update_apply_state(dlg, ctx);
+                if (ctx != NULL) notify_refresh_status(ctx);
+            }
+            return TRUE;
+        case IDC_REFRESH:
+            refresh_list(dlg, ctx);
+            if (ctx != NULL) notify_refresh_status(ctx);
+            return TRUE;
+        case IDC_SETTINGS:
+            DialogBoxParamW(ctx->instance, MAKEINTRESOURCEW(IDD_PREFERENCES), dlg, preferences, (LPARAM)ctx);
+            return TRUE;
+        case IDC_CHECK_UPDATE:
+            SendMessageW(ctx->window_hwnd, WM_COMMAND, ID_CHECK_UPDATE_NOW, 0);
+            return TRUE;
+        case IDC_APPLY_CHANGE: {
+            if (ctx == NULL) return TRUE;
+            HWND selected = selected_window(dlg);
+            if (selected == NULL) return TRUE;
+            if (!IsWindow(selected)) {
+                update_apply_state(dlg, ctx);
+                notify_refresh_status(ctx);
+                return TRUE;
+            }
+            struct notify_view view;
+            notify_get_view(ctx, selected, &view);
+            if (view.selected_is_effective || view.selected_is_pending) {
+                bool ok = guard_disarm_window(ctx);
+                bool confirmed = ok && !guard_is_armed(ctx);
+                if (confirmed) notify_operation_stopped(ctx);
+                else if (ok) notify_operation_stopping(ctx, selected);
+                else notify_operation_stop_failed(ctx, L"无法停止保护，请重试。");
+                notify_refresh_status(ctx);
+                update_apply_state(dlg, ctx);
+                return TRUE;
+            }
+            notify_operation_begin(ctx, selected);
+            if (!guard_arm_window(ctx, selected)) {
+                notify_operation_failed(ctx, selected, PANEL_ARM_FAIL_HINT);
+                notify_refresh_status(ctx);
+                update_apply_state(dlg, ctx);
+                return TRUE;
+            }
+            notify_refresh_status(ctx);
+            update_apply_state(dlg, ctx);
+            return TRUE;
+        }
+        case IDOK:
+            return TRUE;
+        case IDCANCEL:
+            ShowWindow(dlg, SW_HIDE);
+            return TRUE;
+        }
+        break;
+    case WM_JYB_PANEL_UPDATE:
+        if (ctx != NULL) update_apply_state(dlg, ctx);
+        return TRUE;
+        break;
+    case WM_CLOSE:
+        ShowWindow(dlg, SW_HIDE);
+        return TRUE;
+    case WM_DESTROY: {
+        g_stale_selection_hint = false;
+        HFONT heading = (HFONT)SendDlgItemMessageW(dlg, IDC_TITLE, WM_GETFONT, 0, 0);
+        if (heading && heading != (HFONT)SendMessageW(dlg, WM_GETFONT, 0, 0)) DeleteObject(heading);
+        break;
+    }
+    }
+    return FALSE;
 }

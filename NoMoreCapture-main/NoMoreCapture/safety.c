@@ -30,7 +30,7 @@ static DWORD WINAPI safety_watchdog_proc(LPVOID param) {
                 (last_unarmed_remind == 0 || (DWORD)(now - last_unarmed_remind) >= 600000)) {
                 last_unarmed_remind = now;
                 notify_balloon_async(ctx, L"JiYuBlind - 未开启保护",
-                                     L"当前还未开启防录屏保护：请打开控制面板选择窗口并点击“应用”。",
+                                     L"当前还未开启防录屏保护：请打开控制面板选择一个窗口并点击“应用”。",
                                      NIIF_WARNING);
             }
             continue;
@@ -85,20 +85,20 @@ static bool registry_autostart_matches(const wchar_t* expected, bool* out_exists
     return wcscmp(value, expected) == 0;
 }
 
-void safety_autostart_apply(struct context* ctx, bool enable) {
+bool safety_autostart_apply(struct context* ctx, bool enable) {
     wchar_t exe[MAX_PATH] = { 0 };
     wchar_t quoted[MAX_PATH + 4] = { 0 };
     DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return;
+    if (len == 0 || len >= MAX_PATH) return false;
     StringCchPrintfW(quoted, sizeof(quoted) / sizeof(quoted[0]), L"\"%s\"", exe);
     bool exists = false;
     bool matches = registry_autostart_matches(enable ? quoted : L"", &exists);
-    if (matches) return;
+    if (matches) return true;
     HKEY key = NULL;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       0, KEY_SET_VALUE, &key) != ERROR_SUCCESS) {
         if (ctx) tel_event(TEL_LVL_WARN, "autostart.fail", "", "open registry failed", 0, 0, 0);
-        return;
+        return false;
     }
     LONG rc;
     if (enable) {
@@ -116,6 +116,7 @@ void safety_autostart_apply(struct context* ctx, bool enable) {
                   "", enable ? "enabled" : "disabled",
                   enable ? 1 : 0, (long)rc, 0);
     }
+    return rc == ERROR_SUCCESS;
 }
 
 void safety_update_power(struct context* ctx) {
@@ -214,15 +215,15 @@ bool safety_confirm_exit(struct context* ctx, HWND owner) {
     ZeroMemory(&st, sizeof(st));
     guard_get_status(ctx, &st);
     wchar_t text[512];
-    if (st.active > 0) {
+    if (st.fail > 0) {
         StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
-            L"当前已开启防录屏保护（%d 个进程，%d 正常，%d 异常）。\n"
+            L"当前保护的目标窗口出现异常（错误码 %lu）。\n"
             L"退出后会撤销保护，确定退出吗？",
-            st.active, st.ok, st.fail);
+            (unsigned long)st.degraded_err);
     }
     else {
         StringCchCopyW(text, sizeof(text) / sizeof(text[0]),
-            L"当前已开启防录屏保护。\n退出后会撤销保护，确定退出吗？");
+            L"当前正在保护所选窗口。\n退出后会撤销保护，确定退出吗？");
     }
     return MessageBoxW(owner, text, L"JiYuBlind - 确认退出",
                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SYSTEMMODAL) == IDYES;

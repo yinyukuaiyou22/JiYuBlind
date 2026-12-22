@@ -109,34 +109,38 @@ static void free_img(struct context* ctx) {
     ctx->img_y = 0;
 }
 
-bool load_background_image(struct context* ctx) {
-    if (ctx == NULL) {
-        return false;
-    }
-    free_img(ctx);
+static unsigned char* load_img_scaled(struct context* ctx, bool allow_builtin_fallback,
+                                      int* out_w, int* out_h, int* out_ch) {
     int w = 0, h = 0, ch = 0;
     unsigned char* px = NULL;
     if (ctx->background_path[0] != L'\0') {
         px = load_img_file(ctx->background_path, &w, &h, &ch);
     }
-    if (px == NULL) {
-        // 自定义背景失败或未设置，回退到内置背景
+    if (px == NULL && allow_builtin_fallback) {
         px = load_img_resource(&w, &h, &ch);
-        if (px != NULL) {
-            ctx->background_path[0] = L'\0';
-        }
     }
-    if (px == NULL) {
-        return false;
-    }
+    if (px == NULL) return NULL;
     int scale = ctx->scale_percent;
-    if (scale < 5 || scale > 1000) {
-        scale = 100;
-    }
+    if (scale < 5 || scale > 1000) scale = 100;
     px = scale_img(px, &w, &h, scale);
-    if (px == NULL) {
+    if (px == NULL) return NULL;
+    *out_w = w;
+    *out_h = h;
+    *out_ch = ch;
+    return px;
+}
+
+bool load_background_image(struct context* ctx) {
+    if (ctx == NULL) {
         return false;
     }
+    int w = 0, h = 0, ch = 0;
+    unsigned char* px = load_img_scaled(ctx, true, &w, &h, &ch);
+    if (px == NULL) {
+        // Keep the previous image and configured path untouched on failure.
+        return false;
+    }
+    free_img(ctx);
     ctx->img_pixels = px;
     ctx->img_x = w;
     ctx->img_y = h;
@@ -173,27 +177,31 @@ void draw_png_with_premulitply_alpha(struct context* ptr_ctx) {
     }
 }
 
+static void restore_committed_background(struct context* ctx) {
+    StringCchCopyW(ctx->background_path, MAX_PATH, ctx->committed_background_path);
+    ctx->scale_percent = ctx->committed_scale_percent;
+}
+
 // 运行时重新加载背景（自定义/内置 + 缩放），重建 DIB 并重绘主窗口
 bool rebuild_background(struct context* ctx) {
-    int old_w, old_h;
+    int old_w, old_h, new_w = 0, new_h = 0, new_ch = 0;
+    unsigned char* new_pixels = NULL;
     if (ctx == NULL || ctx->window_hwnd == NULL || ctx->hdc == NULL) {
         return false;
     }
     old_w = ctx->window_width;
     old_h = ctx->window_height;
-    if (!load_background_image(ctx)) {
-        /* 旧像素已被释放；保留旧窗口尺寸，避免 WM_NCHITTEST 用新尺寸读旧 DIB。 */
-        ctx->img_pixels = NULL;
-        ctx->img_x = old_w;
-        ctx->img_y = old_h;
+    // A non-empty configured path must load; only an empty path uses the built-in image.
+    new_pixels = load_img_scaled(ctx, ctx->background_path[0] == L'\0', &new_w, &new_h, &new_ch);
+    if (new_pixels == NULL) {
+        restore_committed_background(ctx);
         return false;
     }
 
-    // 创建新的 DIB（不破坏旧的，先暂存到局部变量）
     BITMAPINFO bmi = { 0 };
     bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = ctx->img_x;
-    bmi.bmiHeader.biHeight = -ctx->img_y;
+    bmi.bmiHeader.biWidth = new_w;
+    bmi.bmiHeader.biHeight = -new_h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -201,12 +209,17 @@ bool rebuild_background(struct context* ctx) {
     HBITMAP new_bitmap = CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, &new_bits, NULL, 0);
     if (new_bitmap == NULL || new_bits == NULL) {
         if (new_bitmap != NULL) DeleteObject(new_bitmap);
-        stbi_image_free(ctx->img_pixels);
-        ctx->img_pixels = NULL;
+        stbi_image_free(new_pixels);
         ctx->img_x = old_w;
         ctx->img_y = old_h;
+        restore_committed_background(ctx);
         return false;
     }
+    free_img(ctx);
+    ctx->img_pixels = new_pixels;
+    ctx->img_x = new_w;
+    ctx->img_y = new_h;
+    ctx->cnt_channels = new_ch;
     ctx->window_width = ctx->img_x;
     ctx->window_height = ctx->img_y;
 
@@ -266,13 +279,17 @@ void show_preview_window(const wchar_t* background_path, int scale_percent) {
     unsigned char* px = NULL;
     if (background_path != NULL && background_path[0] != L'\0') {
         px = load_img_file(background_path, &w, &h, &ch);
+        if (px == NULL) {
+            out(L"预览失败：无法加载所选图片", err);
+            return;
+        }
     }
-    if (px == NULL) {
+    else {
         px = load_img_resource(&w, &h, &ch);
-    }
-    if (px == NULL) {
-        out(L"预览失败：无法加载图像", err);
-        return;
+        if (px == NULL) {
+            out(L"预览失败：无法加载图像", err);
+            return;
+        }
     }
     int scale = scale_percent;
     if (scale < 5 || scale > 1000) scale = 100;
@@ -340,6 +357,13 @@ void show_preview_window(const wchar_t* background_path, int scale_percent) {
     }
 
     struct preview_data* pd = (struct preview_data*)malloc(sizeof(struct preview_data));
+    if (pd == NULL) {
+        DestroyWindow(hwnd);
+        DeleteDC(hdc);
+        DeleteObject(bmp);
+        out(L"预览失败：内存不足", err);
+        return;
+    }
     pd->bitmap = bmp;
     pd->hdc = hdc;
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)pd);
@@ -420,9 +444,6 @@ bool add_tray_icon(struct context* ptr_ctx) {
 bool init_panel(struct context* ptr_ctx) {
     ptr_ctx->panel_ctx.panel_hwnd = CreateDialogParamW(ptr_ctx->instance, MAKEINTRESOURCEW(IDD_CONTROL_PANEL), ptr_ctx->window_hwnd, dlg_proc, (LPARAM)ptr_ctx);
     if (ptr_ctx->panel_ctx.panel_hwnd != NULL) {
-        //ShowWindow(ptr_ctx->panel_ctx.panel_hwnd, SW_SHOW);
-        SetWindowPos(ptr_ctx->panel_ctx.panel_hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         return true;
     }
     return false;

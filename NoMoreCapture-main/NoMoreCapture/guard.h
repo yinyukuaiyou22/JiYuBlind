@@ -22,8 +22,14 @@ struct context;
 bool guard_init(struct context* ptr_ctx);
 void guard_shutdown(struct context* ptr_ctx);
 
-/* 对账控制 */
-bool guard_arm(struct context* ptr_ctx, bool on);           /* 应用 / 撤销 */
+/* 单窗口保护控制：只保护一个明确 HWND，不扩散到同进程其它窗口 */
+bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd);
+bool guard_disarm_window(struct context* ptr_ctx);
+bool guard_is_armed(struct context* ptr_ctx);
+HWND guard_target_hwnd(struct context* ptr_ctx);
+
+/* 旧接口保留符号；不再按全局/白名单范围启用保护 */
+bool guard_arm(struct context* ptr_ctx, bool on);           /* 仅 on=false 等价于取消保护 */
 void guard_kick(struct context* ptr_ctx);                   /* 有窗口事件了，尽快对账一次 */
 void guard_tick(struct context* ptr_ctx);                   /* 定时器/消息驱动的对账主体 */
 void guard_flush(struct context* ptr_ctx, DWORD timeout_ms);/* 等 worker 把当前这轮下发做完 */
@@ -40,11 +46,11 @@ struct guard_status_snapshot {
 };
 void guard_get_status(struct context* ptr_ctx, struct guard_status_snapshot* out);
 
-/* 持久化恢复：按上次成功应用的范围自动恢复 */
+/* 旧规则不自动恢复（保留接口避免旧调用方链接失败） */
 void guard_restore_saved(struct context* ptr_ctx);
 void guard_sync_saved_entries(struct context* ptr_ctx, bool is_global_mode);
 
-/* 白名单记账（按进程绑定：同进程的新窗口自动算作受保护） */
+/* 旧白名单记账接口（新流程只维护唯一目标窗口） */
 void guard_clear_entries(struct context* ptr_ctx);
 bool guard_add_entry(struct context* ptr_ctx, HWND hwnd);
 int  guard_count(struct context* ptr_ctx);

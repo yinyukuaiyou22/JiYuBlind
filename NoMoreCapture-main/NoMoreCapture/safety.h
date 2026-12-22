@@ -8,7 +8,7 @@ struct context;
 bool safety_acquire_single_instance(struct context* ctx);
 void safety_init(struct context* ctx);
 void safety_shutdown(struct context* ctx);
-void safety_autostart_apply(struct context* ctx, bool enable);
+bool safety_autostart_apply(struct context* ctx, bool enable);
 void safety_update_power(struct context* ctx);
 void safety_on_power(struct context* ctx, WPARAM wparam);
 void safety_on_session(struct context* ctx, WPARAM wparam);

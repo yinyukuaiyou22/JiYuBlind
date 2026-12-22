@@ -764,7 +764,10 @@ static void update_check_and_download(struct context* ctx, bool manual) {
     char rel_version[64] = { 0 };
 
     if (ctx == NULL) return;
-    if (!ctx->update_enabled) return;
+    if (!ctx->update_enabled) {
+        if (manual) set_update_text(L"检查更新失败（更新已禁用）");
+        return;
+    }
     if (!update_get_base_key(ctx, base, sizeof(base) / sizeof(base[0]),
                              key, sizeof(key) / sizeof(key[0]))) {
         if (manual) set_update_text(L"未配置更新地址或更新密钥");
@@ -980,7 +983,14 @@ static void update_check_and_download(struct context* ctx, bool manual) {
                     WritePrivateProfileStringW(L"update", L"size", size_w, tmp_pending);
                     WritePrivateProfileStringW(L"update", L"path", exe_path, tmp_pending);
                     WritePrivateProfileStringW(L"update", L"old_version", oldw, tmp_pending);
-                    MoveFileExW(tmp_pending, pending, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+                    if (!MoveFileExW(tmp_pending, pending, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        DeleteFileW(tmp_pending);
+                        DeleteFileW(exe_path);
+                        jyb_http_resp_free(&resp);
+                        tel_event(TEL_LVL_WARN, "update.download", "", "write pending failed", 0, 0, 0);
+                        set_update_text(L"新版本保存失败");
+                        return;
+                    }
                 }
             }
             char msg[96];
@@ -1052,5 +1062,8 @@ void update_trigger_check(struct context* ctx) {
     if (g_update_trigger != NULL) {
         notify_set_update_text(L"正在检查更新…");
         SetEvent(g_update_trigger);
+    }
+    else {
+        notify_set_update_text(L"检查更新失败（后台线程未启动）");
     }
 }

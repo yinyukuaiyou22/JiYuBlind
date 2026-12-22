@@ -25,6 +25,7 @@
 #define WM_GUARD_TICK      (WM_USER + 101)
 #define WM_JYB_NOTIFY      (WM_USER + 102)
 #define WM_JYB_STATUS      (WM_USER + 103)
+#define WM_JYB_PANEL_UPDATE (WM_USER + 104)
 
 enum {
     threshold = 3
@@ -118,9 +119,15 @@ struct guard_ctx {
     struct guard_entry entries[GUARD_MAX_ENTRIES];
     int  count;
 
-    /* 上次成功应用的保护范围：重启/热更新后按映像名自动恢复 */
+    /* 上次成功应用的保护范围：仅保留记录，不再自动恢复 */
     wchar_t saved_exes[GUARD_MAX_ENTRIES][MAX_PATH];
     int saved_exe_count;
+
+    /* 当前唯一受保护的目标窗口（单窗口保护：按 HWND 精确记账） */
+    HWND  target_hwnd;
+    DWORD target_pid;
+    DWORD target_want;
+    wchar_t target_exe[MAX_PATH];
 
     struct guard_pid_state pids[GUARD_MAX_PIDS];
 
@@ -181,7 +188,9 @@ struct context {
         int autostart;                      // 开机自启（HKCU Run）
         int prevent_sleep;                  // 保护开启时阻止空闲睡眠/息屏
         int auto_restore;                   // 启动/更新后恢复上次保护范围
-        int last_armed;                     // 上次是否 armed（持久化）
+        wchar_t preferences_path[MAX_PATH];
+        bool show_pause_notice;
+        int last_armed;
         int last_global_mode;               // 上次是否为全局模式
 
         wchar_t update_url[512];            // 更新服务 base；空则从 telemetry_url 推导
@@ -191,6 +200,12 @@ struct context {
         int update_check_interval_min;      // 检查周期（分钟）
 
         int diag_interval_min;              // 自动诊断包上传间隔（分钟，0=关闭）
+
+        /* 最近一次成功持久化或加载的偏好值：保存/重建失败时用于回退 */
+        wchar_t committed_background_path[MAX_PATH];
+        int committed_scale_percent;
+        int committed_diag_interval_min;
+        int committed_autostart;
     };
     struct misc_ctx {
         POINT pt_mouse_down;
@@ -245,7 +260,7 @@ bool load_background_image(struct context* ptr_ctx);
 bool rebuild_background(struct context* ptr_ctx);
 void show_preview_window(const wchar_t* background_path, int scale_percent);
 void config_load(struct context* ptr_ctx);
-void config_save(struct context* ptr_ctx);
+bool config_save_preferences(struct context* ctx);
 void config_save_guard_state(struct context* ptr_ctx);
 
 //DLGPROC dlg_proc; // 回调函数
