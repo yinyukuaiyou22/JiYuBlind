@@ -22,14 +22,19 @@ struct context;
 bool guard_init(struct context* ptr_ctx);
 void guard_shutdown(struct context* ptr_ctx);
 
-/* 单窗口保护控制：只保护一个明确 HWND，不扩散到同进程其它窗口 */
+/* 多窗口保护控制：可同时保护多个明确 HWND，不扩散到同进程其它窗口。
+   guard_arm_window 追加/刷新一个目标并保留列表里已有的目标；
+   guard_disarm_window 只移除指定目标；guard_disarm_all 停止全部。 */
 bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd);
-bool guard_disarm_window(struct context* ptr_ctx);
+bool guard_disarm_window(struct context* ptr_ctx, HWND target_hwnd);
+bool guard_disarm_all(struct context* ptr_ctx);
 bool guard_is_armed(struct context* ptr_ctx);
+int  guard_target_count(struct context* ptr_ctx);
+bool guard_is_target_armed(struct context* ptr_ctx, HWND target_hwnd);
 HWND guard_target_hwnd(struct context* ptr_ctx);
 
 /* 旧接口保留符号；不再按全局/白名单范围启用保护 */
-bool guard_arm(struct context* ptr_ctx, bool on);           /* 仅 on=false 等价于取消保护 */
+bool guard_arm(struct context* ptr_ctx, bool on);           /* 仅 on=false 等价于停止全部 */
 void guard_kick(struct context* ptr_ctx);                   /* 有窗口事件了，尽快对账一次 */
 void guard_tick(struct context* ptr_ctx);                   /* 定时器/消息驱动的对账主体 */
 void guard_flush(struct context* ptr_ctx, DWORD timeout_ms);/* 等 worker 把当前这轮下发做完 */
@@ -41,16 +46,19 @@ struct guard_status_snapshot {
     int active;
     int ok;
     int fail;
+    int pending;
     DWORD degraded_err;
     wchar_t fail_img[64];
 };
 void guard_get_status(struct context* ptr_ctx, struct guard_status_snapshot* out);
+void guard_get_target_status(struct context* ptr_ctx, HWND target_hwnd,
+                             struct guard_status_snapshot* out);
 
 /* 旧规则不自动恢复（保留接口避免旧调用方链接失败） */
 void guard_restore_saved(struct context* ptr_ctx);
 void guard_sync_saved_entries(struct context* ptr_ctx, bool is_global_mode);
 
-/* 旧白名单记账接口（新流程只维护唯一目标窗口） */
+/* 旧白名单记账接口（新流程用 entries 维护当前多窗口保护名单） */
 void guard_clear_entries(struct context* ptr_ctx);
 bool guard_add_entry(struct context* ptr_ctx, HWND hwnd);
 int  guard_count(struct context* ptr_ctx);

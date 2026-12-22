@@ -73,6 +73,82 @@ static bool guard_has_pending_locked(struct context* ptr_ctx) {
     return false;
 }
 
+static bool guard_entry_exists_locked(struct context* ptr_ctx, HWND hwnd) {
+    int i;
+    if (ptr_ctx == NULL || hwnd == NULL) return false;
+    for (i = 0; i < ptr_ctx->guard.count; i++) {
+        if (ptr_ctx->guard.entries[i].hwnd == hwnd) return true;
+    }
+    return false;
+}
+
+static int guard_entry_index_locked(struct context* ptr_ctx, HWND hwnd) {
+    int i;
+    if (ptr_ctx == NULL || hwnd == NULL) return -1;
+    for (i = 0; i < ptr_ctx->guard.count; i++) {
+        if (ptr_ctx->guard.entries[i].hwnd == hwnd) return i;
+    }
+    return -1;
+}
+
+static struct guard_pid_state* guard_find_slot_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd) {
+    int i;
+    if (ptr_ctx == NULL || hwnd == NULL) return NULL;
+    for (i = 0; i < GUARD_MAX_PIDS; i++) {
+        if (ptr_ctx->guard.pids[i].hwnd == hwnd && ptr_ctx->guard.pids[i].pid == pid) {
+            return &ptr_ctx->guard.pids[i];
+        }
+    }
+    return NULL;
+}
+
+static void guard_forget_slot_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd) {
+    int i;
+    if (ptr_ctx == NULL || hwnd == NULL) return;
+    for (i = 0; i < GUARD_MAX_PIDS; i++) {
+        if (ptr_ctx->guard.pids[i].hwnd == hwnd &&
+            (pid == 0 || ptr_ctx->guard.pids[i].pid == pid)) {
+            ZeroMemory(&ptr_ctx->guard.pids[i], sizeof(ptr_ctx->guard.pids[i]));
+        }
+    }
+}
+
+static struct guard_pid_state* guard_find_or_alloc_slot_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd) {
+    int i;
+    struct guard_pid_state* slot = guard_find_slot_locked(ptr_ctx, pid, hwnd);
+    if (slot != NULL) return slot;
+    for (i = 0; i < GUARD_MAX_PIDS; i++) {
+        if (ptr_ctx->guard.pids[i].pid == 0) {
+            slot = &ptr_ctx->guard.pids[i];
+            ZeroMemory(slot, sizeof(*slot));
+            slot->pid = pid;
+            slot->hwnd = hwnd;
+            return slot;
+        }
+    }
+    slot = &ptr_ctx->guard.pids[0];
+    for (i = 1; i < GUARD_MAX_PIDS; i++) {
+        if (ptr_ctx->guard.pids[i].last_ok < slot->last_ok) slot = &ptr_ctx->guard.pids[i];
+    }
+    ZeroMemory(slot, sizeof(*slot));
+    slot->pid = pid;
+    slot->hwnd = hwnd;
+    return slot;
+}
+
+static void guard_queue_job_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd, DWORD want) {
+    struct guard_pid_state* slot;
+    if (pid == 0 || hwnd == NULL) return;
+    slot = guard_find_or_alloc_slot_locked(ptr_ctx, pid, hwnd);
+    slot->pid = pid;
+    slot->hwnd = hwnd;
+    slot->want = want;
+    slot->ok = false;
+    slot->pending = 1;
+    slot->last_try = 0;
+    slot->last_err = 0;
+}
+
 static void guard_run_pending(struct context* ptr_ctx) {
     int i;
     for (i = 0; i < GUARD_MAX_PIDS; i++) {
@@ -100,17 +176,20 @@ static void guard_run_pending(struct context* ptr_ctx) {
                       ok ? (job.want == WDA_NONE ? "released" : "injected") : "injection failed",
                       (long)job.pid, (long)job.want, ok ? 1 : 0);
             EnterCriticalSection(&ptr_ctx->guard.lock);
-            if (ptr_ctx->guard.pids[i].pid == job.pid) {
-                bool release_slot = (job.want == WDA_NONE &&
-                    (ptr_ctx->guard.target_pid != job.pid || !ptr_ctx->guard.armed));
-                ptr_ctx->guard.pids[i].ok = ok;
-                ptr_ctx->guard.pids[i].last_try = GetTickCount();
-                ptr_ctx->guard.pids[i].last_err = ok ? 0 : err;
-                if (ok) {
-                    ptr_ctx->guard.pids[i].last_ok = ptr_ctx->guard.pids[i].last_try;
-                }
-                if (release_slot) {
-                    ZeroMemory(&ptr_ctx->guard.pids[i], sizeof(ptr_ctx->guard.pids[i]));
+            {
+                struct guard_pid_state* slot = guard_find_slot_locked(ptr_ctx, job.pid, job.hwnd);
+                if (slot != NULL) {
+                    bool release_slot = (job.want == WDA_NONE &&
+                        !guard_entry_exists_locked(ptr_ctx, job.hwnd));
+                    slot->ok = ok;
+                    slot->last_try = GetTickCount();
+                    slot->last_err = ok ? 0 : err;
+                    if (ok) {
+                        slot->last_ok = slot->last_try;
+                    }
+                    if (release_slot) {
+                        ZeroMemory(slot, sizeof(*slot));
+                    }
                 }
             }
             LeaveCriticalSection(&ptr_ctx->guard.lock);
@@ -168,47 +247,23 @@ static DWORD WINAPI guard_worker_proc(LPVOID param) {
     return 0;
 }
 
-/* 请求"把某个进程对齐到 want"；同一进程 GUARD_PID_RECHECK_MS 内不重复下发 */
+/* 请求把某个目标 HWND 对齐到 want；同一目标 GUARD_PID_RECHECK_MS 内不重复下发 */
 static void guard_request_pid(struct context* ptr_ctx, DWORD pid, HWND hwnd, DWORD want, bool force) {
     struct guard_pid_state* slot = NULL;
-    struct guard_pid_state* victim = NULL;
     DWORD now = GetTickCount();
-    int i;
 
     if (pid == 0 || hwnd == NULL) return;
-    /* 全局模式会枚举到本程序自己的预览窗/消息框；绝不把 payload 注入自己 */
     if (pid == GetCurrentProcessId()) return;
 
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    for (i = 0; i < GUARD_MAX_PIDS; i++) {
-        if (ptr_ctx->guard.pids[i].pid == pid) { slot = &ptr_ctx->guard.pids[i]; break; }
-    }
-    if (slot == NULL) {
-        for (i = 0; i < GUARD_MAX_PIDS; i++) {
-            if (ptr_ctx->guard.pids[i].pid == 0) { slot = &ptr_ctx->guard.pids[i]; break; }
-        }
-    }
-    if (slot == NULL) {
-        /* 满了：优先顶掉最久没成功过的那个 */
-        victim = &ptr_ctx->guard.pids[0];
-        for (i = 1; i < GUARD_MAX_PIDS; i++) {
-            if (ptr_ctx->guard.pids[i].last_ok < victim->last_ok) victim = &ptr_ctx->guard.pids[i];
-        }
-        slot = victim;
-        ZeroMemory(slot, sizeof(*slot));
-    }
-    if (slot->pid != pid) {
-        ZeroMemory(slot, sizeof(*slot));
-        slot->pid = pid;
-    }
+    slot = guard_find_or_alloc_slot_locked(ptr_ctx, pid, hwnd);
+    slot->pid = pid;
     slot->hwnd = hwnd;
     if (!force) {
         if (slot->ok && slot->want == want && (now - slot->last_ok) < GUARD_PID_RECHECK_MS) {
             LeaveCriticalSection(&ptr_ctx->guard.lock);
             return;
         }
-        /* 刚失败过就先别试了：per-pixel-alpha 分层窗口（error 8）之类的目标
-           每拍重试一次纯属浪费，而且会反复往目标进程里起远程线程 */
         if (!slot->ok && slot->last_try != 0 && (now - slot->last_try) < GUARD_PID_RETRY_MS) {
             LeaveCriticalSection(&ptr_ctx->guard.lock);
             return;
@@ -262,9 +317,8 @@ bool guard_add_entry(struct context* ptr_ctx, HWND hwnd) {
 
     EnterCriticalSection(&ptr_ctx->guard.lock);
     for (i = 0; i < ptr_ctx->guard.count; i++) {
-        /* 同一进程只留一条：真正的保护单位是进程，不是单个窗口 */
-        if (ptr_ctx->guard.entries[i].pid == fresh.pid) {
-            ptr_ctx->guard.entries[i].hwnd = hwnd;
+        if (ptr_ctx->guard.entries[i].hwnd == hwnd) {
+            ptr_ctx->guard.entries[i] = fresh;
             LeaveCriticalSection(&ptr_ctx->guard.lock);
             return true;
         }
@@ -435,73 +489,32 @@ static void guard_ensure_saved_entries(struct context* ptr_ctx) {
     }
 }
 
-static struct guard_pid_state* guard_find_or_alloc_slot_locked(struct context* ptr_ctx, DWORD pid) {
-    int i;
-    struct guard_pid_state* slot = NULL;
-    for (i = 0; i < GUARD_MAX_PIDS; i++) {
-        if (ptr_ctx->guard.pids[i].pid == pid) return &ptr_ctx->guard.pids[i];
+static bool guard_remove_entry_locked(struct context* ptr_ctx, HWND hwnd) {
+    int idx;
+    if (ptr_ctx == NULL || hwnd == NULL) return false;
+    idx = guard_entry_index_locked(ptr_ctx, hwnd);
+    if (idx < 0) return false;
+    for (int i = idx; i + 1 < ptr_ctx->guard.count; i++) {
+        ptr_ctx->guard.entries[i] = ptr_ctx->guard.entries[i + 1];
     }
-    for (i = 0; i < GUARD_MAX_PIDS; i++) {
-        if (ptr_ctx->guard.pids[i].pid == 0) {
-            slot = &ptr_ctx->guard.pids[i];
-            ZeroMemory(slot, sizeof(*slot));
-            slot->pid = pid;
-            return slot;
-        }
+    ptr_ctx->guard.count--;
+    if (ptr_ctx->guard.count > 0) {
+        ZeroMemory(&ptr_ctx->guard.entries[ptr_ctx->guard.count],
+                   sizeof(ptr_ctx->guard.entries[0]));
     }
-    slot = &ptr_ctx->guard.pids[0];
-    for (i = 1; i < GUARD_MAX_PIDS; i++) {
-        if (ptr_ctx->guard.pids[i].last_ok < slot->last_ok) slot = &ptr_ctx->guard.pids[i];
-    }
-    ZeroMemory(slot, sizeof(*slot));
-    slot->pid = pid;
-    return slot;
-}
-
-static void guard_queue_job_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd, DWORD want) {
-    struct guard_pid_state* slot;
-    if (pid == 0 || hwnd == NULL) return;
-    slot = guard_find_or_alloc_slot_locked(ptr_ctx, pid);
-    slot->hwnd = hwnd;
-    slot->want = want;
-    slot->ok = false;
-    slot->pending = 1;
-    slot->last_try = 0;
-    slot->last_err = 0;
-}
-
-static void guard_target_lost(struct context* ptr_ctx, DWORD old_pid, const wchar_t* balloon) {
-    bool was_active = false;
-    HWND old_hwnd = NULL;
-    if (ptr_ctx == NULL) return;
-    EnterCriticalSection(&ptr_ctx->guard.lock);
-    old_hwnd = ptr_ctx->guard.target_hwnd;
-    if (ptr_ctx->guard.armed || old_hwnd != NULL) {
-        int i;
-        was_active = true;
+    if (ptr_ctx->guard.count == 0) {
         ptr_ctx->guard.armed = false;
-        ptr_ctx->guard.target_hwnd = NULL;
-        ptr_ctx->guard.target_pid = 0;
-        ptr_ctx->guard.target_want = 0;
-        ptr_ctx->guard.target_exe[0] = L'\0';
-        ptr_ctx->guard.count = 0;
-        ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
-        for (i = 0; i < GUARD_MAX_PIDS; i++) {
-            if (ptr_ctx->guard.pids[i].pid == old_pid &&
-                (old_hwnd == NULL || ptr_ctx->guard.pids[i].hwnd == old_hwnd)) {
-                ZeroMemory(&ptr_ctx->guard.pids[i], sizeof(ptr_ctx->guard.pids[i]));
-            }
-        }
     }
-    LeaveCriticalSection(&ptr_ctx->guard.lock);
-    if (was_active) {
-        tel_event(TEL_LVL_WARN, "guard.target_closed", "", "target window unavailable",
-                  (long)old_pid, 0, 0);
-        if (balloon != NULL) {
-            notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护已停止", balloon, NIIF_WARNING);
-        }
-        notify_refresh_status_async(ptr_ctx);
-        safety_update_power(ptr_ctx);
+    return true;
+}
+
+static void guard_release_target_locked(struct context* ptr_ctx, HWND hwnd, DWORD pid) {
+    if (ptr_ctx == NULL || hwnd == NULL) return;
+    if (pid != 0 && IsWindow(hwnd)) {
+        guard_queue_job_locked(ptr_ctx, pid, hwnd, WDA_NONE);
+    }
+    else {
+        guard_forget_slot_locked(ptr_ctx, pid, hwnd);
     }
 }
 
@@ -509,6 +522,8 @@ bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd) {
     DWORD pid = 0;
     struct guard_entry fresh;
     HWND target;
+    int idx;
+
     if (ptr_ctx == NULL || target_hwnd == NULL || !IsWindow(target_hwnd)) return false;
     if (ptr_ctx->guard.wake == NULL) return false;
     target = GetAncestor(target_hwnd, GA_ROOT);
@@ -522,69 +537,78 @@ bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd) {
     fresh.pid = pid;
 
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    {
-        HWND old_hwnd = ptr_ctx->guard.target_hwnd;
-        DWORD old_pid = ptr_ctx->guard.target_pid;
-        bool was_armed = ptr_ctx->guard.armed;
-        if (was_armed && old_hwnd != NULL && old_hwnd != target &&
-            old_pid != 0 && old_pid != pid) {
-            /* 切换到一个新进程的窗口：先让旧进程的载荷撤销旧窗口并退出守护 */
-            guard_queue_job_locked(ptr_ctx, old_pid, old_hwnd, WDA_NONE);
-        }
-        /* 同进程切换时，新 JybMaintain 会在载荷内部把旧目标恢复为 WDA_NONE */
-
-        ptr_ctx->guard.target_hwnd = target;
-        ptr_ctx->guard.target_pid = pid;
-        ptr_ctx->guard.target_want = WDA_EXCLUDEFROMCAPTURE;
-        StringCchCopyW(ptr_ctx->guard.target_exe, MAX_PATH, fresh.exe);
-        ptr_ctx->guard.entries[0] = fresh;
-        ptr_ctx->guard.count = 1;
-        ptr_ctx->guard.armed = true;
-        ptr_ctx->guard.last_force = GetTickCount();
-        guard_queue_job_locked(ptr_ctx, pid, target, WDA_EXCLUDEFROMCAPTURE);
+    idx = guard_entry_index_locked(ptr_ctx, target);
+    if (idx >= 0) {
+        ptr_ctx->guard.entries[idx] = fresh;
     }
+    else {
+        if (ptr_ctx->guard.count >= GUARD_MAX_ENTRIES) {
+            LeaveCriticalSection(&ptr_ctx->guard.lock);
+            return false;
+        }
+        ptr_ctx->guard.entries[ptr_ctx->guard.count++] = fresh;
+    }
+    ptr_ctx->guard.armed = true;
+    ptr_ctx->guard.last_force = GetTickCount();
+    guard_queue_job_locked(ptr_ctx, pid, target, WDA_EXCLUDEFROMCAPTURE);
     LeaveCriticalSection(&ptr_ctx->guard.lock);
 
-    tel_event(TEL_LVL_INFO, "guard.apply", "", "single window target", (long)pid, 0, 0);
+    tel_event(TEL_LVL_INFO, "guard.apply", "", idx >= 0 ? "refreshed target" : "added target",
+              (long)pid, (long)ptr_ctx->guard.count, 0);
     if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
     notify_refresh_status_async(ptr_ctx);
     safety_update_power(ptr_ctx);
     return true;
 }
 
-bool guard_disarm_window(struct context* ptr_ctx) {
-    HWND old_hwnd = NULL;
+bool guard_disarm_window(struct context* ptr_ctx, HWND target_hwnd) {
     DWORD old_pid = 0;
     bool was_active = false;
     if (ptr_ctx == NULL) return false;
+    if (target_hwnd == NULL) return false;
 
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    old_hwnd = ptr_ctx->guard.target_hwnd;
-    old_pid = ptr_ctx->guard.target_pid;
-    was_active = ptr_ctx->guard.armed || old_hwnd != NULL;
-    ptr_ctx->guard.armed = false;
-    ptr_ctx->guard.target_hwnd = NULL;
-    ptr_ctx->guard.target_pid = 0;
-    ptr_ctx->guard.target_want = 0;
-    ptr_ctx->guard.target_exe[0] = L'\0';
-    ptr_ctx->guard.count = 0;
-    ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
-    InterlockedExchange(&ptr_ctx->guard.dirty, 0);
-    if (old_hwnd != NULL && old_pid != 0 && IsWindow(old_hwnd)) {
-        guard_queue_job_locked(ptr_ctx, old_pid, old_hwnd, WDA_NONE);
-    }
-    else if (old_pid != 0) {
-        int i;
-        for (i = 0; i < GUARD_MAX_PIDS; i++) {
-            if (ptr_ctx->guard.pids[i].pid == old_pid) {
-                ZeroMemory(&ptr_ctx->guard.pids[i], sizeof(ptr_ctx->guard.pids[i]));
-            }
+    {
+        int idx = guard_entry_index_locked(ptr_ctx, target_hwnd);
+        if (idx >= 0) {
+            old_pid = ptr_ctx->guard.entries[idx].pid;
+            was_active = true;
+            guard_remove_entry_locked(ptr_ctx, target_hwnd);
+            guard_release_target_locked(ptr_ctx, target_hwnd, old_pid);
         }
+        ptr_ctx->guard.dirty = 0;
     }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
 
     if (was_active) {
-        tel_event(TEL_LVL_INFO, "guard.stop", "", "single window stop", (long)old_pid, 0, 0);
+        tel_event(TEL_LVL_INFO, "guard.stop", "", "removed target", (long)old_pid, 0, 0);
+        if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
+        notify_refresh_status_async(ptr_ctx);
+        safety_update_power(ptr_ctx);
+    }
+    return true;
+}
+
+bool guard_disarm_all(struct context* ptr_ctx) {
+    bool was_active = false;
+    int removed = 0;
+    if (ptr_ctx == NULL) return false;
+
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    was_active = ptr_ctx->guard.armed || ptr_ctx->guard.count > 0;
+    removed = ptr_ctx->guard.count;
+    for (int i = 0; i < ptr_ctx->guard.count; i++) {
+        struct guard_entry* e = &ptr_ctx->guard.entries[i];
+        guard_release_target_locked(ptr_ctx, e->hwnd, e->pid);
+    }
+    ptr_ctx->guard.count = 0;
+    ptr_ctx->guard.armed = false;
+    ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
+    ptr_ctx->guard.dirty = 0;
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    if (was_active) {
+        tel_event(TEL_LVL_INFO, "guard.stop", "", "stopped all targets", removed, 0, 0);
         if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
         notify_refresh_status_async(ptr_ctx);
         safety_update_power(ptr_ctx);
@@ -596,27 +620,86 @@ bool guard_is_armed(struct context* ptr_ctx) {
     bool armed;
     if (ptr_ctx == NULL) return false;
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    armed = ptr_ctx->guard.armed;
+    armed = ptr_ctx->guard.armed && ptr_ctx->guard.count > 0;
     LeaveCriticalSection(&ptr_ctx->guard.lock);
     return armed;
 }
 
+int guard_target_count(struct context* ptr_ctx) {
+    int n;
+    if (ptr_ctx == NULL) return 0;
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    n = ptr_ctx->guard.armed ? ptr_ctx->guard.count : 0;
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+    return n;
+}
+
+bool guard_is_target_armed(struct context* ptr_ctx, HWND target_hwnd) {
+    bool found = false;
+    if (ptr_ctx == NULL || target_hwnd == NULL) return false;
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    found = ptr_ctx->guard.armed && guard_entry_index_locked(ptr_ctx, target_hwnd) >= 0;
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+    return found;
+}
+
 HWND guard_target_hwnd(struct context* ptr_ctx) {
-    HWND hwnd;
+    HWND hwnd = NULL;
     if (ptr_ctx == NULL) return NULL;
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    hwnd = ptr_ctx->guard.target_hwnd;
+    if (ptr_ctx->guard.armed && ptr_ctx->guard.count > 0) {
+        hwnd = ptr_ctx->guard.entries[0].hwnd;
+    }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
     return hwnd;
 }
 
+void guard_get_target_status(struct context* ptr_ctx, HWND target_hwnd,
+                             struct guard_status_snapshot* out) {
+    DWORD fail_pid = 0;
+    if (out == NULL) return;
+    ZeroMemory(out, sizeof(*out));
+    if (ptr_ctx == NULL || target_hwnd == NULL) return;
+
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    if (ptr_ctx->guard.armed && guard_entry_index_locked(ptr_ctx, target_hwnd) >= 0 &&
+        IsWindow(target_hwnd)) {
+        int idx = guard_entry_index_locked(ptr_ctx, target_hwnd);
+        DWORD pid = ptr_ctx->guard.entries[idx].pid;
+        struct guard_pid_state* s = guard_find_slot_locked(ptr_ctx, pid, target_hwnd);
+        out->active = 1;
+        if (s == NULL || s->pending || (!s->ok && s->last_try == 0)) {
+            out->pending = 1;
+        }
+        else if (s->ok && s->want == WDA_EXCLUDEFROMCAPTURE) {
+            out->ok = 1;
+        }
+        else {
+            out->fail = 1;
+            out->degraded_err = s->last_err;
+            fail_pid = s->pid;
+        }
+    }
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    if (fail_pid != 0) {
+        char img8[64] = { 0 };
+        tel_img_of(fail_pid, img8, (int)sizeof(img8));
+        if (img8[0] != '\0') {
+            MultiByteToWideChar(CP_UTF8, 0, img8, -1, out->fail_img,
+                                (int)(sizeof(out->fail_img) / sizeof(out->fail_img[0])) - 1);
+        }
+    }
+}
+
 void guard_tick(struct context* ptr_ctx) {
-    HWND target;
-    DWORD pid;
-    DWORD want;
-    DWORD real_pid = 0;
+    struct guard_entry snapshot[GUARD_MAX_ENTRIES];
+    int n = 0;
     DWORD now;
     bool force = false;
+    int lost_count = 0;
+    bool lost_closed = false;
+    bool lost_unsafe = false;
 
     if (ptr_ctx == NULL || !ptr_ctx->guard.armed) return;
     InterlockedExchange(&ptr_ctx->guard.dirty, 0);
@@ -624,53 +707,124 @@ void guard_tick(struct context* ptr_ctx) {
     InterlockedExchange(&ptr_ctx->guard.last_tick, (LONG)now);
 
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    target = ptr_ctx->guard.target_hwnd;
-    pid = ptr_ctx->guard.target_pid;
-    want = ptr_ctx->guard.target_want ? ptr_ctx->guard.target_want : WDA_EXCLUDEFROMCAPTURE;
-    LeaveCriticalSection(&ptr_ctx->guard.lock);
-
-    if (target == NULL || !IsWindow(target)) {
-        guard_target_lost(ptr_ctx, pid, L"目标窗口已关闭，保护已自动停止。");
-        return;
-    }
-    GetWindowThreadProcessId(target, &real_pid);
-    if (real_pid == 0 || real_pid == GetCurrentProcessId() || is_unsafe_process_pid(real_pid)) {
-        guard_target_lost(ptr_ctx, pid, L"目标窗口已不可保护，保护已自动停止。");
-        return;
-    }
-    if (real_pid != pid) {
-        EnterCriticalSection(&ptr_ctx->guard.lock);
-        if (ptr_ctx->guard.target_hwnd == target) {
-            ptr_ctx->guard.target_pid = real_pid;
-            if (ptr_ctx->guard.count > 0) ptr_ctx->guard.entries[0].pid = real_pid;
-        }
-        LeaveCriticalSection(&ptr_ctx->guard.lock);
-        pid = real_pid;
-    }
-
+    n = ptr_ctx->guard.count;
+    if (n > GUARD_MAX_ENTRIES) n = GUARD_MAX_ENTRIES;
+    for (int i = 0; i < n; i++) snapshot[i] = ptr_ctx->guard.entries[i];
     if ((DWORD)(now - ptr_ctx->guard.last_force) >= GUARD_FORCE_MS) {
         ptr_ctx->guard.last_force = now;
         force = true;
     }
-    guard_request_pid(ptr_ctx, pid, target, want, force);
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
 
-    /* 清理已处理完的旧目标释放槽（不影响当前目标） */
+    for (int i = 0; i < n; i++) {
+        HWND target = snapshot[i].hwnd;
+        DWORD pid = snapshot[i].pid;
+        DWORD real_pid = 0;
+        bool lost = false;
+        bool closed = false;
+        bool unsafe = false;
+
+        if (target == NULL || !IsWindow(target)) {
+            lost = true;
+            closed = true;
+        }
+        else {
+            GetWindowThreadProcessId(target, &real_pid);
+            if (real_pid == 0) {
+                lost = true;
+                closed = true;
+            }
+            else if (real_pid == GetCurrentProcessId() || is_unsafe_process_pid(real_pid)) {
+                lost = true;
+                unsafe = true;
+            }
+            else if (real_pid != pid) {
+                EnterCriticalSection(&ptr_ctx->guard.lock);
+                {
+                    int idx = guard_entry_index_locked(ptr_ctx, target);
+                    if (idx >= 0) ptr_ctx->guard.entries[idx].pid = real_pid;
+                }
+                guard_forget_slot_locked(ptr_ctx, pid, target);
+                LeaveCriticalSection(&ptr_ctx->guard.lock);
+                pid = real_pid;
+            }
+        }
+
+        if (lost) {
+            EnterCriticalSection(&ptr_ctx->guard.lock);
+            if (guard_remove_entry_locked(ptr_ctx, target)) {
+                if (unsafe && target != NULL && IsWindow(target)) {
+                    guard_queue_job_locked(ptr_ctx, pid, target, WDA_NONE);
+                }
+                else {
+                    guard_forget_slot_locked(ptr_ctx, pid, target);
+                }
+            }
+            LeaveCriticalSection(&ptr_ctx->guard.lock);
+            lost_count++;
+            if (closed) lost_closed = true;
+            if (unsafe) lost_unsafe = true;
+            tel_event(TEL_LVL_WARN, "guard.target_closed", "",
+                      unsafe ? "target window unavailable" : "target window closed",
+                      (long)pid, 0, 0);
+            continue;
+        }
+        guard_request_pid(ptr_ctx, pid, target, WDA_EXCLUDEFROMCAPTURE, force);
+    }
+
     EnterCriticalSection(&ptr_ctx->guard.lock);
     for (int i = 0; i < GUARD_MAX_PIDS; i++) {
         struct guard_pid_state* s = &ptr_ctx->guard.pids[i];
-        if (s->pid != 0 && s->pid != pid && s->want == WDA_NONE &&
-            !s->pending && s->last_try != 0) {
+        if (s->pid != 0 && s->want == WDA_NONE && !s->pending && s->last_try != 0 &&
+            !guard_entry_exists_locked(ptr_ctx, s->hwnd)) {
             ZeroMemory(s, sizeof(*s));
         }
     }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    if (lost_count > 0) {
+        bool still_armed;
+        int remain = 0;
+        wchar_t balloon[256];
+        EnterCriticalSection(&ptr_ctx->guard.lock);
+        still_armed = ptr_ctx->guard.armed && ptr_ctx->guard.count > 0;
+        remain = ptr_ctx->guard.count;
+        LeaveCriticalSection(&ptr_ctx->guard.lock);
+        if (still_armed) {
+            if (lost_closed) {
+                StringCchPrintfW(balloon, ARRAYSIZE(balloon),
+                    L"目标窗口已关闭，已停止对该窗口的保护；其余 %d 个窗口继续保护。", remain);
+            }
+            else if (lost_unsafe) {
+                StringCchPrintfW(balloon, ARRAYSIZE(balloon),
+                    L"目标窗口已不可保护，已移除该窗口；其余 %d 个窗口继续保护。", remain);
+            }
+            else {
+                StringCchCopyW(balloon, ARRAYSIZE(balloon), L"部分目标窗口已不可用，已移除。");
+            }
+        }
+        else if (lost_closed) {
+            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已关闭，保护已自动停止。");
+        }
+        else if (lost_unsafe) {
+            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可保护，保护已自动停止。");
+        }
+        else {
+            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可用，保护已自动停止。");
+        }
+        notify_balloon_async(ptr_ctx, still_armed ? L"JiYuBlind - 已移除窗口" : L"JiYuBlind - 保护已停止",
+                             balloon, NIIF_WARNING);
+        notify_refresh_status_async(ptr_ctx);
+        safety_update_power(ptr_ctx);
+        if (!still_armed) return;
+    }
 
     if ((DWORD)(now - guard_last_summary) >= 60000) {
         struct guard_status_snapshot st;
         guard_last_summary = now;
         guard_get_status(ptr_ctx, &st);
         tel_event(st.fail > 0 ? TEL_LVL_WARN : TEL_LVL_INFO, "guard.summary", "",
-                  st.fail > 0 ? "target not protected" : "target protected",
+                  st.fail > 0 ? "some windows not protected" : "targets protected",
                   st.active, st.ok, st.fail);
         if (ptr_ctx->window_hwnd != NULL &&
             GetWindowThreadProcessId(ptr_ctx->window_hwnd, NULL) == GetCurrentThreadId()) {
@@ -704,34 +858,32 @@ void guard_kick(struct context* ptr_ctx) {
 
 bool guard_arm(struct context* ptr_ctx, bool on) {
     if (ptr_ctx == NULL) return false;
-    if (!on) return guard_disarm_window(ptr_ctx);
+    if (!on) return guard_disarm_all(ptr_ctx);
     /* 旧的白名单/全局自动应用已暂停；新流程必须明确传入目标 HWND。 */
     return false;
 }
 
 void guard_remove_all(struct context* ptr_ctx) {
     if (ptr_ctx == NULL) return;
-    if (ptr_ctx->guard.armed || ptr_ctx->guard.target_hwnd != NULL) {
-        guard_disarm_window(ptr_ctx);
-    }
+    guard_disarm_all(ptr_ctx);
 }
 
 void guard_force_reapply(struct context* ptr_ctx) {
+    int count = 0;
     if (ptr_ctx == NULL || !ptr_ctx->guard.armed) return;
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    for (int i = 0; i < GUARD_MAX_PIDS; i++) {
-        struct guard_pid_state* s = &ptr_ctx->guard.pids[i];
-        if (s->pid != 0 && s->pid == ptr_ctx->guard.target_pid &&
-            s->hwnd == ptr_ctx->guard.target_hwnd) {
-            s->ok = false;
-            s->want = ptr_ctx->guard.target_want ? ptr_ctx->guard.target_want : WDA_EXCLUDEFROMCAPTURE;
-            s->pending = 1;
-            s->last_try = 0;
-        }
+    for (int i = 0; i < ptr_ctx->guard.count; i++) {
+        struct guard_entry* e = &ptr_ctx->guard.entries[i];
+        struct guard_pid_state* s = guard_find_or_alloc_slot_locked(ptr_ctx, e->pid, e->hwnd);
+        s->ok = false;
+        s->want = WDA_EXCLUDEFROMCAPTURE;
+        s->pending = 1;
+        s->last_try = 0;
+        count++;
     }
-    LeaveCriticalSection(&ptr_ctx->guard.lock);
     ptr_ctx->guard.last_force = GetTickCount();
-    tel_event(TEL_LVL_INFO, "guard.rearm", "", "force reapply target", 0, 0, 0);
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+    tel_event(TEL_LVL_INFO, "guard.rearm", "", "force reapply targets", count, 0, 0);
     if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
     guard_kick(ptr_ctx);
     if (GetCurrentThreadId() == GetWindowThreadProcessId(ptr_ctx->window_hwnd, NULL)) {
@@ -753,23 +905,26 @@ void guard_get_status(struct context* ptr_ctx, struct guard_status_snapshot* out
     ZeroMemory(out, sizeof(*out));
     if (ptr_ctx == NULL) return;
     EnterCriticalSection(&ptr_ctx->guard.lock);
-    if (ptr_ctx->guard.armed && ptr_ctx->guard.target_hwnd != NULL &&
-        IsWindow(ptr_ctx->guard.target_hwnd)) {
-        int i;
-        out->active = 1;
-        for (i = 0; i < GUARD_MAX_PIDS; i++) {
-            struct guard_pid_state* s = &ptr_ctx->guard.pids[i];
-            if (s->pid == 0 || s->pid != ptr_ctx->guard.target_pid) continue;
-            if (s->hwnd != NULL && s->hwnd != ptr_ctx->guard.target_hwnd) continue;
-            if (s->ok && s->want == ptr_ctx->guard.target_want) {
-                out->ok = 1;
+    if (ptr_ctx->guard.armed) {
+        for (int i = 0; i < ptr_ctx->guard.count; i++) {
+            struct guard_entry* e = &ptr_ctx->guard.entries[i];
+            struct guard_pid_state* s;
+            if (e->hwnd == NULL || !IsWindow(e->hwnd)) continue;
+            out->active++;
+            s = guard_find_slot_locked(ptr_ctx, e->pid, e->hwnd);
+            if (s == NULL || s->pending || (!s->ok && s->last_try == 0)) {
+                out->pending++;
             }
-            else if (!s->pending && s->last_try != 0) {
-                out->fail = 1;
-                out->degraded_err = s->last_err;
-                if (fail_pid == 0) fail_pid = s->pid;
+            else if (s->ok && s->want == WDA_EXCLUDEFROMCAPTURE) {
+                out->ok++;
             }
-            break;
+            else {
+                out->fail++;
+                if (fail_pid == 0) {
+                    fail_pid = s->pid;
+                    out->degraded_err = s->last_err;
+                }
+            }
         }
     }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
@@ -784,7 +939,8 @@ void guard_get_status(struct context* ptr_ctx, struct guard_status_snapshot* out
 }
 
 /* 等 worker 把当前这轮做完（"应用"按钮的进度语义） */
-void guard_flush(struct context* ptr_ctx, DWORD timeout_ms) {    DWORD start;
+void guard_flush(struct context* ptr_ctx, DWORD timeout_ms) {
+    DWORD start;
     if (ptr_ctx == NULL || ptr_ctx->guard.worker == NULL || ptr_ctx->guard.idle == NULL) return;
     guard_tick(ptr_ctx);
     if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
@@ -837,8 +993,8 @@ bool guard_init(struct context* ptr_ctx) {
 }
 
 void guard_shutdown(struct context* ptr_ctx) {
-    DWORD release_pids[GUARD_MAX_PIDS + 1];
-    HWND release_hwnds[GUARD_MAX_PIDS + 1];
+    DWORD release_pids[GUARD_MAX_ENTRIES + GUARD_MAX_PIDS + 1];
+    HWND release_hwnds[GUARD_MAX_ENTRIES + GUARD_MAX_PIDS + 1];
     int release_n = 0;
     if (ptr_ctx == NULL) return;
 
@@ -849,8 +1005,6 @@ void guard_shutdown(struct context* ptr_ctx) {
     InterlockedExchange(&ptr_ctx->guard.stop, 1);
     if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
     if (ptr_ctx->guard.worker != NULL) {
-        /* 注入最长可能卡在 WaitForSingleObject(10s)，给它足够时间自己收尾；
-           真超时就不关句柄了：进程马上退出，泄漏比"关掉还在用的句柄"安全 */
         if (WaitForSingleObject(ptr_ctx->guard.worker, 15000) == WAIT_OBJECT_0) {
             CloseHandle(ptr_ctx->guard.worker);
             ptr_ctx->guard.worker = NULL;
@@ -860,38 +1014,40 @@ void guard_shutdown(struct context* ptr_ctx) {
     }
 
     if (ptr_ctx->guard.worker == NULL) {
-        int i;
+        int i, j;
         EnterCriticalSection(&ptr_ctx->guard.lock);
-        if (ptr_ctx->guard.target_hwnd != NULL && ptr_ctx->guard.target_pid != 0) {
-            release_pids[release_n] = ptr_ctx->guard.target_pid;
-            release_hwnds[release_n] = ptr_ctx->guard.target_hwnd;
-            release_n++;
+        for (i = 0; i < ptr_ctx->guard.count; i++) {
+            struct guard_entry* e = &ptr_ctx->guard.entries[i];
+            if (e->hwnd == NULL || e->pid == 0) continue;
+            bool dup = false;
+            for (j = 0; j < release_n; j++) {
+                if (release_pids[j] == e->pid && release_hwnds[j] == e->hwnd) { dup = true; break; }
+            }
+            if (!dup && release_n < (int)(sizeof(release_pids) / sizeof(release_pids[0]))) {
+                release_pids[release_n] = e->pid;
+                release_hwnds[release_n] = e->hwnd;
+                release_n++;
+            }
         }
         for (i = 0; i < GUARD_MAX_PIDS; i++) {
             struct guard_pid_state* s = &ptr_ctx->guard.pids[i];
             if (s->pid == 0 || s->hwnd == NULL) continue;
             bool dup = false;
-            for (int j = 0; j < release_n; j++) {
+            for (j = 0; j < release_n; j++) {
                 if (release_pids[j] == s->pid && release_hwnds[j] == s->hwnd) { dup = true; break; }
             }
-            if (!dup) {
+            if (!dup && release_n < (int)(sizeof(release_pids) / sizeof(release_pids[0]))) {
                 release_pids[release_n] = s->pid;
                 release_hwnds[release_n] = s->hwnd;
                 release_n++;
             }
         }
         ptr_ctx->guard.armed = false;
-        ptr_ctx->guard.target_hwnd = NULL;
-        ptr_ctx->guard.target_pid = 0;
-        ptr_ctx->guard.target_want = 0;
-        ptr_ctx->guard.target_exe[0] = L'\0';
         ptr_ctx->guard.count = 0;
         ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
         ZeroMemory(ptr_ctx->guard.pids, sizeof(ptr_ctx->guard.pids));
         LeaveCriticalSection(&ptr_ctx->guard.lock);
 
-        /* 退出时同步撤销唯一目标（以及尚未处理完的旧目标释放），
-           shellcode 回退路径没有载荷守护，不能让窗口停在受保护状态。 */
         for (i = 0; i < release_n; i++) {
             if (release_hwnds[i] != NULL && IsWindow(release_hwnds[i]) &&
                 release_pids[i] != 0 && release_pids[i] != GetCurrentProcessId()) {
@@ -901,10 +1057,10 @@ void guard_shutdown(struct context* ptr_ctx) {
         }
     }
     else {
-        /* worker 未停下：不要在它背后并发注入，避免撤销后又被贴回 WDA */
+        EnterCriticalSection(&ptr_ctx->guard.lock);
         ptr_ctx->guard.armed = false;
-        ptr_ctx->guard.target_hwnd = NULL;
-        ptr_ctx->guard.target_pid = 0;
-        ptr_ctx->guard.target_want = 0;
+        ptr_ctx->guard.count = 0;
+        ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
+        LeaveCriticalSection(&ptr_ctx->guard.lock);
     }
 }

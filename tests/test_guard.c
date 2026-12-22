@@ -1,4 +1,4 @@
-// Regression tests for host-side single-window guard state/reconciliation.
+// Regression tests for host-side multi-window guard state/reconciliation.
 #define _CRT_SECURE_NO_WARNINGS
 #pragma warning(disable:4273)
 
@@ -161,19 +161,23 @@ int main(void) {
     CHECK(ctx.guard.armed == false, "guard_restore_saved does nothing");
     guard_sync_saved_entries(&ctx, false);
     CHECK(guard_arm_window(&ctx, NULL) == false, "null target rejected");
+    CHECK(guard_disarm_window(&ctx, NULL) == false, "null disarm rejected");
 
     // Protect window A (pid 100).
     reset_calls();
     CHECK(guard_arm_window(&ctx, wa) == true, "arm window A succeeds");
-    CHECK(guard_is_armed(&ctx) == true && guard_target_hwnd(&ctx) == wa, "target A recorded");
-    CHECK(ctx.guard.target_pid == 100 && ctx.guard.target_want == WDA_EXCLUDEFROMCAPTURE,
-          "target pid and affinity recorded");
+    CHECK(guard_is_armed(&ctx) == true && guard_target_hwnd(&ctx) == wa &&
+          guard_target_count(&ctx) == 1 && guard_is_target_armed(&ctx, wa),
+          "target A recorded");
     guard_run_pending(&ctx);
     CHECK(has_inject(100, wa, WDA_EXCLUDEFROMCAPTURE), "injection targets only window A");
     CHECK(g_inject_count == 1, "single injection for A");
     struct guard_status_snapshot st;
+    struct guard_status_snapshot tst;
     guard_get_status(&ctx, &st);
+    guard_get_target_status(&ctx, wa, &tst);
     CHECK(st.active == 1 && st.ok == 1 && st.fail == 0, "status ok after A protected");
+    CHECK(tst.active == 1 && tst.ok == 1 && tst.fail == 0, "per-target status ok for A");
 
     // Tick keeps the same target and does not inject another window.
     reset_calls();
@@ -189,50 +193,80 @@ int main(void) {
     guard_run_pending(&ctx);
     CHECK(has_inject(100, wa, WDA_EXCLUDEFROMCAPTURE), "force reapply targets A");
 
-    // Same-process switch to B: overwrite slot, no separate release job needed
-    // (payload restores the old same-process target itself).
+    // Adding another window B in the same process keeps A protected.
     reset_calls();
-    CHECK(guard_arm_window(&ctx, wb) == true, "switch to window B succeeds");
-    CHECK(guard_target_hwnd(&ctx) == wb && ctx.guard.target_pid == 100, "target B recorded");
+    CHECK(guard_arm_window(&ctx, wb) == true, "add window B succeeds");
+    CHECK(guard_target_hwnd(&ctx) == wa && guard_target_count(&ctx) == 2,
+          "A and B both recorded");
+    guard_get_target_status(&ctx, wb, &tst);
+    CHECK(tst.active == 1 && tst.pending == 1 && tst.ok == 0, "B pending before worker runs");
     guard_run_pending(&ctx);
-    CHECK(has_inject(100, wb, WDA_EXCLUDEFROMCAPTURE), "switch injects B");
-    CHECK(!has_inject(100, wa, WDA_NONE), "same-process switch does not queue extra release");
-
-    // Different-process switch to C: old target B gets release job, C gets protect job.
-    reset_calls();
-    CHECK(guard_arm_window(&ctx, wc) == true, "switch to window C (pid 200) succeeds");
-    CHECK(guard_target_hwnd(&ctx) == wc && ctx.guard.target_pid == 200, "target C recorded");
-    guard_run_pending(&ctx);
-    CHECK(has_inject(100, wb, WDA_NONE), "old process B target released on switch");
-    CHECK(has_inject(200, wc, WDA_EXCLUDEFROMCAPTURE), "new process C target protected");
+    CHECK(has_inject(100, wb, WDA_EXCLUDEFROMCAPTURE), "adding B injects B");
+    CHECK(!has_inject(100, wa, WDA_NONE), "adding B does not release A");
     guard_get_status(&ctx, &st);
-    CHECK(st.active == 1 && st.ok == 1, "status ok for C");
+    CHECK(st.active == 2 && st.ok == 2 && st.fail == 0, "status ok for A and B");
 
-    // Failure status carries error code and retries on force.
+    // Adding a window from another process C keeps A and B protected too.
+    reset_calls();
+    CHECK(guard_arm_window(&ctx, wc) == true, "add window C (pid 200) succeeds");
+    CHECK(guard_target_count(&ctx) == 3, "three targets recorded");
+    guard_run_pending(&ctx);
+    CHECK(has_inject(200, wc, WDA_EXCLUDEFROMCAPTURE), "adding C protects C");
+    CHECK(!has_inject(100, wa, WDA_NONE) && !has_inject(100, wb, WDA_NONE),
+          "adding C releases neither A nor B");
+    guard_get_status(&ctx, &st);
+    CHECK(st.active == 3 && st.ok == 3, "status ok for A, B and C");
+
+    // Failure status carries error code and retries on force (all active targets).
     reset_calls();
     g_inject_fail = true;
     g_inject_err = 8;
     guard_force_reapply(&ctx);
     guard_run_pending(&ctx);
     guard_get_status(&ctx, &st);
-    CHECK(st.active == 1 && st.ok == 0 && st.fail == 1 && st.degraded_err == 8,
-          "injection failure exposed in status");
+    CHECK(st.active == 3 && st.ok == 0 && st.fail == 3 && st.degraded_err == 8,
+          "injection failure exposed in status for all targets");
     reset_calls();
     guard_force_reapply(&ctx);
     guard_run_pending(&ctx);
     guard_get_status(&ctx, &st);
-    CHECK(st.active == 1 && st.ok == 1 && st.fail == 0, "successful retry restores ok status");
+    CHECK(st.active == 3 && st.ok == 3 && st.fail == 0, "successful retry restores ok status");
 
-    // Target window closed: guard stops automatically and notifies.
+    // Closing one target removes only that target; other targets stay protected.
     reset_calls();
-    find_win(wc)->exists = false;
+    find_win(wa)->exists = false;
     guard_tick(&ctx);
-    CHECK(guard_is_armed(&ctx) == false && guard_target_hwnd(&ctx) == NULL,
-          "closed target stops protection");
+    CHECK(guard_is_armed(&ctx) && guard_target_count(&ctx) == 2 &&
+          !guard_is_target_armed(&ctx, wa) && guard_is_target_armed(&ctx, wb),
+          "closed target removed while B and C remain armed");
     CHECK(g_balloon_count == 1 && wcsstr(g_balloon_text, L"目标窗口已关闭") != NULL,
           "closed target notifies user");
     guard_get_status(&ctx, &st);
-    CHECK(st.active == 0, "status cleared after target closed");
+    CHECK(st.active == 2 && st.ok == 2, "status keeps remaining targets after one closes");
+
+    // Removing one target releases only that window and keeps others.
+    reset_calls();
+    CHECK(guard_disarm_window(&ctx, wb) == true, "remove window B");
+    CHECK(guard_is_armed(&ctx) && guard_target_count(&ctx) == 1 &&
+          !guard_is_target_armed(&ctx, wb) && guard_is_target_armed(&ctx, wc),
+          "B removed while C remains armed");
+    guard_run_pending(&ctx);
+    CHECK(has_inject(100, wb, WDA_NONE), "removing B injects WDA_NONE for B");
+    CHECK(!has_inject(200, wc, WDA_NONE), "removing B does not release C");
+    guard_get_status(&ctx, &st);
+    CHECK(st.active == 1 && st.ok == 1, "status ok for remaining C");
+
+    // Closing the last target stops protection and notifies.
+    reset_calls();
+    find_win(wc)->exists = false;
+    guard_tick(&ctx);
+    CHECK(guard_is_armed(&ctx) == false && guard_target_hwnd(&ctx) == NULL &&
+          guard_target_count(&ctx) == 0,
+          "last closed target stops protection");
+    CHECK(g_balloon_count == 1 && wcsstr(g_balloon_text, L"目标窗口已关闭") != NULL,
+          "last closed target notifies user");
+    guard_get_status(&ctx, &st);
+    CHECK(st.active == 0, "status cleared after all targets closed");
 
     // Unsafe process rejected.
     g_unsafe_pid = 300;
@@ -240,23 +274,31 @@ int main(void) {
     CHECK(guard_is_armed(&ctx) == false, "unsafe rejection leaves guard unarmed");
     g_unsafe_pid = 0;
 
-    // Disarm releases the target.
+    // Re-arm two windows and stop all at once.
+    find_win(wa)->exists = true;
+    find_win(wb)->exists = true;
     reset_calls();
     CHECK(guard_arm_window(&ctx, wa) == true, "re-arm window A");
+    CHECK(guard_arm_window(&ctx, wb) == true, "re-arm window B");
     guard_run_pending(&ctx);
     reset_calls();
-    CHECK(guard_disarm_window(&ctx) == true, "disarm window A");
-    CHECK(guard_is_armed(&ctx) == false && guard_target_hwnd(&ctx) == NULL, "disarm clears target");
+    CHECK(guard_disarm_all(&ctx) == true, "disarm all targets");
+    CHECK(guard_is_armed(&ctx) == false && guard_target_count(&ctx) == 0,
+          "disarm all clears targets");
     guard_run_pending(&ctx);
-    CHECK(has_inject(100, wa, WDA_NONE), "disarm injects WDA_NONE for target");
+    CHECK(has_inject(100, wa, WDA_NONE) && has_inject(100, wb, WDA_NONE),
+          "disarm all releases every target");
 
-    // Shutdown with stopped worker synchronously releases an armed target.
+    // Shutdown with stopped worker synchronously releases all armed targets.
     reset_calls();
     CHECK(guard_arm_window(&ctx, wa) == true, "re-arm A before shutdown");
+    CHECK(guard_arm_window(&ctx, wb) == true, "re-arm B before shutdown");
     reset_calls();
     guard_shutdown(&ctx);
-    CHECK(has_inject(100, wa, WDA_NONE), "shutdown synchronously releases target");
-    CHECK(guard_is_armed(&ctx) == false && guard_target_hwnd(&ctx) == NULL, "shutdown clears guard state");
+    CHECK(has_inject(100, wa, WDA_NONE) && has_inject(100, wb, WDA_NONE),
+          "shutdown synchronously releases all targets");
+    CHECK(guard_is_armed(&ctx) == false && guard_target_hwnd(&ctx) == NULL,
+          "shutdown clears guard state");
 
     if (ctx.guard.wake) CloseHandle(ctx.guard.wake);
     if (ctx.guard.idle) CloseHandle(ctx.guard.idle);

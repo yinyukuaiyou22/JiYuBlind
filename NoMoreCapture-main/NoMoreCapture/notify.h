@@ -41,6 +41,10 @@ enum notify_view_state {
 
 struct notify_view {
     int state;
+    int active_count;
+    int ok_count;
+    int pending_count;
+    int fail_count;
     bool has_effective;
     HWND effective_hwnd;
     bool selected_is_effective;

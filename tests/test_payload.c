@@ -1,4 +1,4 @@
-// Regression test for payload.c single-window guard behavior.
+// Regression test for payload.c multi-window guard behavior.
 // Compiles payload.c into the test binary and calls JybMaintain directly on
 // windows owned by this test process.
 #define _CRT_SECURE_NO_WARNINGS
@@ -33,8 +33,10 @@ int main(void) {
                              50, 50, 200, 120, NULL, NULL, inst, NULL);
     HWND b = CreateWindowExW(0, L"STATIC", L"Fake Window B", WS_POPUP | WS_VISIBLE,
                              300, 50, 200, 120, NULL, NULL, inst, NULL);
-    CHECK(a != NULL && b != NULL, "test windows created");
-    if (!a || !b) return 1;
+    HWND c = CreateWindowExW(0, L"STATIC", L"Fake Window C", WS_POPUP | WS_VISIBLE,
+                             550, 50, 200, 120, NULL, NULL, inst, NULL);
+    CHECK(a != NULL && b != NULL && c != NULL, "test windows created");
+    if (!a || !b || !c) return 1;
 
     JYB_ARGS args;
     ZeroMemory(&args, sizeof(args));
@@ -49,37 +51,70 @@ int main(void) {
     if (err != 1) printf("INFO JybMaintain(A) returned 0x%lx\n", (unsigned long)err);
     CHECK(err == 1, "protect window A succeeds");
     CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE, "window A protected");
-    CHECK(affinity_of(b) == WDA_NONE, "sibling window B not protected by initial apply");
+    CHECK(affinity_of(b) == WDA_NONE && affinity_of(c) == WDA_NONE,
+          "other windows not protected by initial apply");
 
     Sleep(150);
     CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE, "guard keeps A protected");
-    CHECK(affinity_of(b) == WDA_NONE, "guard does not spread to B");
+    CHECK(affinity_of(b) == WDA_NONE && affinity_of(c) == WDA_NONE,
+          "guard does not spread to other windows");
 
-    // If affinity on A is reset externally, guard thread restores only A.
+    // Adding B must keep A protected and add B in parallel.
+    args.hwnd = (ULONGLONG)(ULONG_PTR)b;
+    CHECK(JybMaintain(&args) == 1, "add protection for window B");
+    CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE && affinity_of(b) == WDA_EXCLUDEFROMCAPTURE,
+          "A and B protected in parallel");
+    CHECK(affinity_of(c) == WDA_NONE, "unselected C stays unprotected");
+    Sleep(150);
+    CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE && affinity_of(b) == WDA_EXCLUDEFROMCAPTURE,
+          "guard keeps both A and B protected");
+
+    // External reset on one target is repaired without touching the other.
     CHECK(SetWindowDisplayAffinity(a, WDA_NONE) != 0, "reset A affinity for guard test");
     CHECK(wait_affinity(a, WDA_EXCLUDEFROMCAPTURE, 2500), "guard re-applies affinity to A");
-    CHECK(affinity_of(b) == WDA_NONE, "guard still leaves B alone");
+    CHECK(affinity_of(b) == WDA_EXCLUDEFROMCAPTURE, "guard keeps B protected after A repair");
+    CHECK(affinity_of(c) == WDA_NONE, "guard still leaves C alone");
 
-    // Switching to B must restore A and protect only B.
-    args.hwnd = (ULONGLONG)(ULONG_PTR)b;
-    CHECK(JybMaintain(&args) == 1, "switch protection to window B");
-    CHECK(affinity_of(b) == WDA_EXCLUDEFROMCAPTURE, "window B protected after switch");
-    CHECK(affinity_of(a) == WDA_NONE, "old window A restored after switch");
-    Sleep(150);
-    CHECK(affinity_of(b) == WDA_EXCLUDEFROMCAPTURE && affinity_of(a) == WDA_NONE,
-          "guard keeps only B protected after switch");
-
-    // Cancel protection: B restored, guard thread exits.
+    // Removing B restores only B; A stays protected and guard stays alive.
     args.hwnd = (ULONGLONG)(ULONG_PTR)b;
     args.affinity = WDA_NONE;
     CHECK(JybMaintain(&args) == 1, "release window B succeeds");
     CHECK(affinity_of(b) == WDA_NONE, "window B restored");
+    CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE, "window A remains protected after B release");
+    Sleep(150);
+    CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE && affinity_of(b) == WDA_NONE,
+          "guard keeps A while B stays released");
+    CHECK(InterlockedCompareExchange(&g_guard_started, 0, 0) != 0,
+          "guard thread stays alive while another target is protected");
+    CHECK(InterlockedCompareExchange(&g_want_affinity, 0, 0) != 0,
+          "guard desire remains while another target is protected");
+
+    // Removing the last target restores it and lets the guard thread exit.
+    args.hwnd = (ULONGLONG)(ULONG_PTR)a;
+    CHECK(JybMaintain(&args) == 1, "release last window A succeeds");
+    CHECK(affinity_of(a) == WDA_NONE, "window A restored");
     for (int i = 0; i < 100 && InterlockedCompareExchange(&g_guard_started, 0, 0) != 0; i++) Sleep(25);
-    CHECK(InterlockedCompareExchange(&g_guard_started, 0, 0) == 0, "guard thread exited after release");
-    CHECK(InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0, "guard desire cleared after release");
+    CHECK(InterlockedCompareExchange(&g_guard_started, 0, 0) == 0, "guard thread exited after last release");
+    CHECK(InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0, "guard desire cleared after last release");
+
+    // Removing multiple targets at once works as well.
+    args.hwnd = (ULONGLONG)(ULONG_PTR)a;
+    args.affinity = WDA_EXCLUDEFROMCAPTURE;
+    CHECK(JybMaintain(&args) == 1, "protect A again");
+    args.hwnd = (ULONGLONG)(ULONG_PTR)b;
+    CHECK(JybMaintain(&args) == 1, "protect B again");
+    CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE && affinity_of(b) == WDA_EXCLUDEFROMCAPTURE,
+          "A and B protected again");
+    args.hwnd = (ULONGLONG)(ULONG_PTR)a;
+    args.affinity = WDA_NONE;
+    CHECK(JybMaintain(&args) == 1, "release A");
+    args.hwnd = (ULONGLONG)(ULONG_PTR)b;
+    CHECK(JybMaintain(&args) == 1, "release B");
+    CHECK(affinity_of(a) == WDA_NONE && affinity_of(b) == WDA_NONE, "both windows restored");
 
     DestroyWindow(a);
     DestroyWindow(b);
+    DestroyWindow(c);
     printf("test_payload: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

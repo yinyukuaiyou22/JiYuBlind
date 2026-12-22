@@ -83,8 +83,19 @@ void tel_open_log_dir(void) { g_tel_open_calls++; }
 
 void guard_tick(struct context* ctx) { (void)ctx; g_guard_tick_calls++; }
 bool guard_is_armed(struct context* ctx) { (void)ctx; return g_guard_armed; }
+int guard_target_count(struct context* ctx) { (void)ctx; return g_guard_armed ? 1 : 0; }
+bool guard_is_target_armed(struct context* ctx, HWND hwnd) { (void)ctx; return g_guard_armed && hwnd == g_guard_target; }
 HWND guard_target_hwnd(struct context* ctx) { (void)ctx; return g_guard_target; }
-bool guard_disarm_window(struct context* ctx) {
+int guard_count(struct context* ctx) { (void)ctx; return g_guard_armed ? 1 : 0; }
+HWND guard_hwnd_at(struct context* ctx, int index) { (void)ctx; return (index == 0 && g_guard_armed) ? g_guard_target : NULL; }
+bool guard_disarm_window(struct context* ctx, HWND hwnd) {
+    (void)ctx; (void)hwnd;
+    g_guard_disarm_calls++;
+    g_guard_armed = false;
+    g_guard_target = NULL;
+    return true;
+}
+bool guard_disarm_all(struct context* ctx) {
     (void)ctx;
     g_guard_disarm_calls++;
     g_guard_armed = false;
@@ -95,6 +106,12 @@ void guard_kick(struct context* ctx) { (void)ctx; g_guard_kick_calls++; }
 void guard_get_status(struct context* ctx, struct guard_status_snapshot* out) {
     (void)ctx;
     if (out) *out = g_guard_status;
+}
+void guard_get_target_status(struct context* ctx, HWND hwnd, struct guard_status_snapshot* out) {
+    (void)ctx;
+    if (!out) return;
+    if (g_guard_armed && hwnd != NULL && hwnd == g_guard_target) *out = g_guard_status;
+    else ZeroMemory(out, sizeof(*out));
 }
 
 // ---- helpers -------------------------------------------------------------

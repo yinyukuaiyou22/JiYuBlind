@@ -232,18 +232,18 @@ LRESULT CALLBACK lilith_wndproc(
             break;
         }
         case ID_HELP: {
-            MessageBoxW(hwnd, L"在面板列表中选择一个窗口并点击“应用”，只保护该窗口；同一程序的其他窗口不受影响。\n"
-                         L"再次点击“取消保护”，或从托盘菜单选择“停止保护”，即可取消。\n"
+            MessageBoxW(hwnd, L"在面板列表中选择一个窗口并点击“应用”，把该窗口加入保护名单；可继续选择其他窗口并点击“应用”，多个窗口会并行保护。\n"
+                         L"选中已保护的窗口再次点击“取消保护”，只移除该窗口；从托盘菜单选择“停止保护”，停止全部受保护窗口。\n"
                          L"关闭面板不会退出程序，可从托盘菜单重新打开。",
                          L"JiYuBlind · 帮助", MB_OK | MB_ICONINFORMATION);
             break;
         }
         case ID_STOP_PROTECT: {
             if (ptr_ctx != NULL) {
-                bool was_active = guard_is_armed(ptr_ctx) || guard_target_hwnd(ptr_ctx) != NULL;
+                bool was_active = guard_is_armed(ptr_ctx) || guard_target_count(ptr_ctx) > 0;
                 if (was_active) {
                     HWND target = guard_target_hwnd(ptr_ctx);
-                    bool ok = guard_disarm_window(ptr_ctx);
+                    bool ok = guard_disarm_all(ptr_ctx);
                     bool confirmed = ok && !guard_is_armed(ptr_ctx);
                     if (confirmed) notify_operation_stopped(ptr_ctx);
                     else if (ok) notify_operation_stopping(ptr_ctx, target);

@@ -36,13 +36,15 @@ typedef struct JYB_ARGS {
    之前是纯 200ms 轮询，实测目标进程要吃掉 1.7% 单核，对"高性能"这条要求不合格 */
 #define JYB_SWEEP_MS     1000
 #define JYB_MIN_GAP_MS    150
+#define JYB_MAX_TARGETS   128
 
 static volatile LONG g_want_affinity = 0;   // 0 = 守护停止
 static volatile LONG g_guard_started = 0;
-/* 单窗口保护状态：只守护这一个 HWND，绝不扩散到同进程其它窗口。
-   g_state_lock 保护 g_target_hwnd 与 g_want_affinity 的成对切换。 */
+/* 多窗口保护名单：只守护明确传入的 HWND，绝不扩散到同进程其它窗口。
+   g_state_lock 保护 g_targets / g_target_count 与 g_want_affinity 的成对变更。 */
 static SRWLOCK g_state_lock = SRWLOCK_INIT;
-static ULONGLONG g_target_hwnd = 0;
+static ULONGLONG g_targets[JYB_MAX_TARGETS];
+static int g_target_count = 0;
 
 /* ------------------------------------------------------------------ */
 /* 诊断上报：只写宿主的命名管道，不落盘、不发网络                        */
@@ -145,14 +147,46 @@ static void jyb_apply_one(HWND hwnd, DWORD aff) {
     InterlockedIncrement(&g_tel_ok);
 }
 
-static void jyb_apply_target(DWORD aff) {
-    HWND target;
-    AcquireSRWLockShared(&g_state_lock);
-    target = (HWND)(ULONG_PTR)g_target_hwnd;
-    ReleaseSRWLockShared(&g_state_lock);
-    if (target != NULL) {
-        jyb_apply_one(target, aff);
+static bool jyb_target_present_locked(HWND hwnd) {
+    int i;
+    ULONGLONG v = (ULONGLONG)(ULONG_PTR)hwnd;
+    for (i = 0; i < g_target_count; i++) {
+        if (g_targets[i] == v) return true;
     }
+    return false;
+}
+
+static bool jyb_target_add_locked(HWND hwnd) {
+    ULONGLONG v = (ULONGLONG)(ULONG_PTR)hwnd;
+    if (jyb_target_present_locked(hwnd)) return true;
+    if (g_target_count >= JYB_MAX_TARGETS) return false;
+    g_targets[g_target_count++] = v;
+    return true;
+}
+
+static bool jyb_target_remove_locked(HWND hwnd) {
+    ULONGLONG v = (ULONGLONG)(ULONG_PTR)hwnd;
+    int i;
+    for (i = 0; i < g_target_count; i++) {
+        if (g_targets[i] == v) {
+            g_targets[i] = g_targets[g_target_count - 1];
+            g_target_count--;
+            g_targets[g_target_count] = 0;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void jyb_apply_all(DWORD aff) {
+    int n;
+    AcquireSRWLockShared(&g_state_lock);
+    n = g_target_count;
+    if (n > JYB_MAX_TARGETS) n = JYB_MAX_TARGETS;
+    for (int i = 0; i < n; i++) {
+        jyb_apply_one((HWND)(ULONG_PTR)g_targets[i], aff);
+    }
+    ReleaseSRWLockShared(&g_state_lock);
 }
 
 /* 只负责把守护线程从 MsgWait 里叫醒，真正的补设在循环里做 */
@@ -199,11 +233,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
         owner = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
     }
     jyb_tel(JYB_TEL_START, (DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0), 0, 0);
-    /* 必须先建消息队列再装钩子：WINEVENT_OUTOFCONTEXT 依赖本线程的消息循环，
-       队列不存在的瞬间装钩子会直接失败（踩过，表现为"补设要等 2s 兜底扫描"） */
     PeekMessageW(&seed, NULL, WM_USER, WM_USER, PM_NOREMOVE);
-    /* 注意：绝对不能加 WINEVENT_SKIPOWNPROCESS —— 钩子就装在目标进程里，
-       要的正是在"本进程自己的窗口"创建/显示时被叫醒。 */
     hook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, NULL, jyb_event_proc, 0, 0,
                            WINEVENT_OUTOFCONTEXT);
     jyb_dbg(L"hook", (long)(ULONG_PTR)hook);
@@ -218,36 +248,44 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     for (;;) {
         DWORD waited;
         MSG msg;
-        HWND target;
+        int remaining = 0;
+        bool pruned = false;
 
         AcquireSRWLockShared(&g_state_lock);
         aff = (DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0);
-        target = (HWND)(ULONG_PTR)g_target_hwnd;
+        remaining = g_target_count;
         ReleaseSRWLockShared(&g_state_lock);
 
         if (aff == 0) {
-            /* 撤销请求刚到达时不要直接退出：旧线程退出与新的 JybMaintain
-               并发时会把刚设好的亲和性又清掉。 */
             if ((DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0) != 0) {
                 continue;
             }
             break;
         }
-        if (target == NULL || !IsWindow(target)) {
-            bool cleared = false;
+        if (remaining == 0) {
+            InterlockedExchange(&g_want_affinity, 0);
+            break;
+        }
+        {
+            int i;
             AcquireSRWLockExclusive(&g_state_lock);
-            if ((DWORD)InterlockedCompareExchange(&g_want_affinity, 0, 0) == aff &&
-                (HWND)(ULONG_PTR)g_target_hwnd == target) {
+            for (i = g_target_count - 1; i >= 0; i--) {
+                HWND h = (HWND)(ULONG_PTR)g_targets[i];
+                if (h == NULL || !IsWindow(h)) {
+                    g_targets[i] = g_targets[g_target_count - 1];
+                    g_target_count--;
+                    g_targets[g_target_count] = 0;
+                    pruned = true;
+                }
+            }
+            if (g_target_count == 0) {
                 InterlockedExchange(&g_want_affinity, 0);
-                g_target_hwnd = 0;
-                cleared = true;
             }
             ReleaseSRWLockExclusive(&g_state_lock);
-            if (cleared) {
+            if (pruned) {
                 jyb_tel(JYB_TEL_STOP, 0, 0, 0);
-                break;
+                continue;
             }
-            continue;
         }
         waited = MsgWaitForMultipleObjects(owner != NULL ? 1 : 0,
                                           owner != NULL ? &owner : NULL, FALSE,
@@ -255,15 +293,12 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
         if (owner != NULL && waited == WAIT_OBJECT_0) {
             jyb_tel(JYB_TEL_OWNER_GONE, 0, 0, 0);
             stop_all = true;
-            break;   /* 宿主退出：收手，并还原唯一目标窗口 */
+            break;
         }
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        /* 拿不到 SYNCHRONIZE 句柄时（例如宿主完整性更高）用 pid 探测存活：
-           进程不存在时 OpenProcess 返回 ERROR_INVALID_PARAMETER；
-           权限不足时继续守护，等宿主退出、pid 消失后再收手。 */
         if (owner == NULL && owner_pid != 0) {
             HANDLE probe = OpenProcess(SYNCHRONIZE, FALSE, owner_pid);
             if (probe != NULL) {
@@ -278,7 +313,7 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
             DWORD now = GetTickCount();
             if ((DWORD)(now - last_sweep) >= JYB_MIN_GAP_MS) {
                 last_sweep = now;
-                jyb_apply_target(aff);
+                jyb_apply_all(aff);
                 jyb_tel_flush_sweep();
             }
         }
@@ -286,30 +321,29 @@ static DWORD WINAPI jyb_guard_thread(LPVOID param) {
     if (hook != NULL) {
         UnhookWinEvent(hook);
     }
-    /* 先释放“正在守护”标记，让退出期间到达的新 JybMaintain 能重新拉起线程。 */
-    InterlockedExchange(&g_guard_started, 0);
     {
-        ULONGLONG stop_target = 0;
+        HWND stop_list[JYB_MAX_TARGETS];
+        int stop_n = 0;
         bool restart = false;
         AcquireSRWLockExclusive(&g_state_lock);
-        {
-            LONG cur_want = (LONG)InterlockedCompareExchange(&g_want_affinity, 0, 0);
-            ULONGLONG cur_target = g_target_hwnd;
-            if (stop_all || cur_want == 0) {
-                stop_target = cur_target;
-                g_target_hwnd = 0;
-                InterlockedExchange(&g_want_affinity, 0);
-            }
-            else {
-                /* 退出前又收到了新的保护请求：不要还原，直接交给新线程继续守护 */
-                restart = true;
-            }
+        InterlockedExchange(&g_guard_started, 0);
+        if (!stop_all && g_want_affinity != 0 && g_target_count > 0) {
+            restart = true;
+        }
+        else {
+            stop_n = g_target_count;
+            if (stop_n > JYB_MAX_TARGETS) stop_n = JYB_MAX_TARGETS;
+            for (int i = 0; i < stop_n; i++) stop_list[i] = (HWND)(ULONG_PTR)g_targets[i];
+            g_target_count = 0;
+            ZeroMemory(g_targets, sizeof(g_targets));
+            InterlockedExchange(&g_want_affinity, 0);
         }
         ReleaseSRWLockExclusive(&g_state_lock);
-        if (stop_target != 0) {
-            HWND h = (HWND)(ULONG_PTR)stop_target;
-            if (IsWindow(h)) {
-                jyb_apply_one(h, 0);   /* 只还原唯一的目标窗口 */
+        if (stop_n > 0) {
+            for (int i = 0; i < stop_n; i++) {
+                if (stop_list[i] != NULL && IsWindow(stop_list[i])) {
+                    jyb_apply_one(stop_list[i], 0);
+                }
             }
             jyb_tel_flush_sweep();
         }
@@ -337,7 +371,7 @@ static DWORD jyb_start_guard(DWORD owner_pid) {
     return 1;
 }
 
-/* 对外的唯一入口：设置 hwnd 的亲和性，并让本进程进入/退出单窗口守护状态 */
+/* 对外的唯一入口：把 hwnd 加入/移出本进程的多窗口保护名单 */
 __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     DWORD err;
     HWND target;
@@ -351,66 +385,37 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     g_tel_owner = args->owner_pid;
     if (!SetWindowDisplayAffinity(target, args->affinity)) {
         err = GetLastError();
-        if (args->affinity != 0) {
-            /* 切换到新目标失败：不要留下旧目标继续被守护，避免宿主状态与载荷脱节 */
-            ULONGLONG old_target = 0;
-            AcquireSRWLockExclusive(&g_state_lock);
-            if (g_target_hwnd != 0 && (HWND)(ULONG_PTR)g_target_hwnd != target) {
-                old_target = g_target_hwnd;
-                g_target_hwnd = 0;
-                InterlockedExchange(&g_want_affinity, 0);
-            }
-            ReleaseSRWLockExclusive(&g_state_lock);
-            if (old_target != 0) {
-                HWND oh = (HWND)(ULONG_PTR)old_target;
-                if (IsWindow(oh)) {
-                    if (!SetWindowDisplayAffinity(oh, WDA_NONE)) {
-                        Sleep(50);
-                        SetWindowDisplayAffinity(oh, WDA_NONE);
-                    }
-                }
-            }
-        }
         jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 0, err ? err : 0xE0000003u);
-        /* 失败时把 Win32 错误码带回去，0xE0000003 = 有错误码但为 0（不该发生） */
         return err ? err : 0xE0000003u;
     }
     jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 1, 0);
     if (args->affinity == 0) {
         jyb_tel(JYB_TEL_STOP, 0, 0, 0);
         AcquireSRWLockExclusive(&g_state_lock);
-        if ((HWND)(ULONG_PTR)g_target_hwnd == target) {
-            InterlockedExchange(&g_want_affinity, 0);   /* 撤销：守护线程下一拍自己退出并还原 */
-            g_target_hwnd = 0;
+        jyb_target_remove_locked(target);
+        if (g_target_count == 0) {
+            InterlockedExchange(&g_want_affinity, 0);
         }
         ReleaseSRWLockExclusive(&g_state_lock);
         return 1u;
     }
     {
-        HWND old_target = NULL;
+        bool added;
         AcquireSRWLockExclusive(&g_state_lock);
-        old_target = (HWND)(ULONG_PTR)g_target_hwnd;
-        g_target_hwnd = (ULONGLONG)(ULONG_PTR)target;
-        InterlockedExchange(&g_want_affinity, (LONG)args->affinity);
+        added = jyb_target_add_locked(target);
+        if (added) {
+            InterlockedExchange(&g_want_affinity, (LONG)args->affinity);
+        }
         ReleaseSRWLockExclusive(&g_state_lock);
-        /* 同进程切换目标：只把旧目标恢复为 WDA_NONE，绝不遗留两个受保护窗口。 */
-        if (old_target != NULL && old_target != target && IsWindow(old_target)) {
-            DWORD old_pid = 0;
-            GetWindowThreadProcessId(old_target, &old_pid);
-            if (old_pid == GetCurrentProcessId()) {
-                if (!SetWindowDisplayAffinity(old_target, WDA_NONE)) {
-                    Sleep(50);
-                    SetWindowDisplayAffinity(old_target, WDA_NONE);
-                }
-            }
+        if (!added) {
+            return 0xE0000004u;
         }
     }
     if (!jyb_start_guard(args->owner_pid)) {
         /* 守护起不来也不影响这一次已经写成功的亲和性 */
         return 1u;
     }
-    /* 立刻对齐一轮，别等 1s 之后 */
-    jyb_apply_target(args->affinity);
+    jyb_apply_all(args->affinity);
     jyb_tel_flush_sweep();
     return 1u;
 }

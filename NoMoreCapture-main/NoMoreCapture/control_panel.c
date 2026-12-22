@@ -7,6 +7,8 @@
 #define PANEL_MAX_LIST_WINDOWS 512
 #define PANEL_STALE_HINT L"所选窗口已关闭；已清除选择，请刷新列表。"
 #define PANEL_ARM_FAIL_HINT L"无法保护所选窗口；请刷新列表后重试。"
+#define PANEL_HINT_SELECT L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。"
+#define PANEL_HINT_SELECTED L"点击“应用”保护此窗口；可继续选择其他窗口并行保护。"
 
 struct panel_window_item {
     HWND hwnd;
@@ -186,9 +188,19 @@ static void update_apply_state(HWND dlg, struct context* ctx) {
         g_stale_selection_hint = true;
     }
     if (ctx != NULL) notify_set_selection(ctx, selected);
+    int protected_count = ctx != NULL ? guard_target_count(ctx) : 0;
 
     if (count <= 0) {
-        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"暂无可选窗口。打开窗口后，请刷新列表。");
+        if (protected_count > 0) {
+            wchar_t hint[256];
+            StringCchPrintfW(hint, ARRAYSIZE(hint),
+                L"当前正在保护 %d 个窗口；暂无可选窗口。打开窗口后，请刷新列表。",
+                protected_count);
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
+        }
+        else {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"暂无可选窗口。打开窗口后，请刷新列表。");
+        }
         EnableWindow(apply, FALSE);
         SetWindowTextW(apply, L"应用");
         InvalidateRect(apply, NULL, TRUE);
@@ -196,9 +208,19 @@ static void update_apply_state(HWND dlg, struct context* ctx) {
         return;
     }
     if (selected == NULL) {
-        SetDlgItemTextW(dlg, IDC_SCOPE_HINT,
-                        (stale || g_stale_selection_hint) ? PANEL_STALE_HINT
-            : L"选择一个窗口，仅保护该窗口；其他窗口不受影响。");
+        wchar_t hint[256];
+        if (stale || g_stale_selection_hint) {
+            StringCchCopyW(hint, ARRAYSIZE(hint), PANEL_STALE_HINT);
+        }
+        else if (protected_count > 0) {
+            StringCchPrintfW(hint, ARRAYSIZE(hint),
+                L"当前正在保护 %d 个窗口。选择一个窗口后点击“应用”可继续加入。",
+                protected_count);
+        }
+        else {
+            StringCchCopyW(hint, ARRAYSIZE(hint), PANEL_HINT_SELECT);
+        }
+        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
         EnableWindow(apply, FALSE);
         SetWindowTextW(apply, L"应用");
         InvalidateRect(apply, NULL, TRUE);
@@ -217,7 +239,16 @@ static void update_apply_state(HWND dlg, struct context* ctx) {
             SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在停止保护，请稍候…");
         }
         else if (view.selected_is_effective) {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在保护此窗口；再次点击可取消。");
+            if (protected_count > 1) {
+                wchar_t hint[256];
+                StringCchPrintfW(hint, ARRAYSIZE(hint),
+                    L"正在保护此窗口；再次点击可取消。当前共保护 %d 个窗口。",
+                    protected_count);
+                SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
+            }
+            else {
+                SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在保护此窗口；再次点击可取消。");
+            }
         }
         else {
             SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在应用保护，请稍候；再次点击可取消。");
@@ -229,7 +260,15 @@ static void update_apply_state(HWND dlg, struct context* ctx) {
         SetWindowTextW(apply, L"应用");
     }
     else {
-        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"点击“应用”仅保护此窗口；其他窗口不受影响。");
+        if (protected_count > 0) {
+            wchar_t hint[256];
+            StringCchPrintfW(hint, ARRAYSIZE(hint),
+                L"点击“应用”保护此窗口；当前已保护 %d 个窗口。", protected_count);
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
+        }
+        else {
+            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, PANEL_HINT_SELECTED);
+        }
         SetWindowTextW(apply, L"应用");
     }
     InvalidateRect(apply, NULL, TRUE);
@@ -393,11 +432,16 @@ INT_PTR CALLBACK dlg_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             struct notify_view view;
             notify_get_view(ctx, selected, &view);
             if (view.selected_is_effective || view.selected_is_pending) {
-                bool ok = guard_disarm_window(ctx);
-                bool confirmed = ok && !guard_is_armed(ctx);
-                if (confirmed) notify_operation_stopped(ctx);
-                else if (ok) notify_operation_stopping(ctx, selected);
-                else notify_operation_stop_failed(ctx, L"无法停止保护，请重试。");
+                bool ok = guard_disarm_window(ctx, selected);
+                if (!ok) {
+                    notify_operation_stop_failed(ctx, L"无法停止保护，请重试。");
+                }
+                else if (guard_is_target_armed(ctx, selected)) {
+                    notify_operation_stopping(ctx, selected);
+                }
+                else if (!guard_is_armed(ctx)) {
+                    notify_operation_stopped(ctx);
+                }
                 notify_refresh_status(ctx);
                 update_apply_state(dlg, ctx);
                 return TRUE;

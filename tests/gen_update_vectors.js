@@ -24,12 +24,12 @@ const exeSha = crypto.createHash('sha256').update(exeBuf).digest('hex');
 
 function makeManifest(overrides) {
   const obj = Object.assign({
-    version: '1.2.3',
+    version: '1.2.4',
     channel: 'friends',
     arch,
     sha256: exeSha,
     size: exeBuf.length,
-    notice: '测试公告 v1.2.3',
+    notice: '测试公告 v1.2.4',
     notes: 'test notes',
     check_interval_min: 60,
   }, overrides || {});
@@ -53,12 +53,12 @@ function cString(text) {
 }
 
 const mAvail = makeManifest({});
-const mCurrent = makeManifest({ version: '1.2.2', notice: 'current' });
+const mCurrent = makeManifest({ version: '1.2.3', notice: 'current' });
 const mWrongChannel = makeManifest({ channel: 'other' });
 const mWrongArch = makeManifest({ arch: arch === 'x64' ? 'x86' : 'x64' });
 const mBadSize = makeManifest({ size: 0 });
 const mBadSha = makeManifest({ sha256: '00' });
-const mMissing = JSON.stringify({ version: '1.2.3', channel: 'friends', arch });
+const mMissing = JSON.stringify({ version: '1.2.4', channel: 'friends', arch });
 const badSig = Buffer.alloc(64, 0).toString('base64');
 
 const vectors = [

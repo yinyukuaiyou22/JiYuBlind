@@ -214,11 +214,30 @@ static const wchar_t* operation_relation_text(HWND target, HWND selected) {
     return L"已应用的窗口";
 }
 
+static HWND notify_find_target(struct context* ctx, int mode) {
+    int n = guard_target_count(ctx);
+    for (int i = 0; i < n; i++) {
+        HWND h = guard_hwnd_at(ctx, i);
+        struct guard_status_snapshot s;
+        if (h == NULL) continue;
+        guard_get_target_status(ctx, h, &s);
+        if (mode == 1 && s.ok > 0) return h;
+        if (mode == 2 && s.fail > 0) return h;
+        if (mode == 3 && s.pending > 0) return h;
+    }
+    return NULL;
+}
+
 /* 从 guard 现状与最近一次尝试共同生成唯一视图；不修改任何状态。 */
 static void notify_compute_view(struct context* ctx, HWND selected, struct notify_view* out) {
     struct guard_status_snapshot st;
+    struct guard_status_snapshot ts;
     bool armed;
     HWND target;
+    bool selected_armed;
+    bool sel_ok;
+    bool sel_pending;
+    bool sel_fail;
     bool effective;
     bool failed_now;
     bool pending;
@@ -229,44 +248,76 @@ static void notify_compute_view(struct context* ctx, HWND selected, struct notif
     ZeroMemory(out, sizeof(*out));
     out->state = NOTIFY_VIEW_NOT_STARTED;
     ZeroMemory(&st, sizeof(st));
+    ZeroMemory(&ts, sizeof(ts));
     if (ctx != NULL) guard_get_status(ctx, &st);
     armed = ctx != NULL && guard_is_armed(ctx);
     target = ctx != NULL ? guard_target_hwnd(ctx) : NULL;
+    selected_armed = selected != NULL && ctx != NULL && guard_is_target_armed(ctx, selected);
+    if (selected_armed) guard_get_target_status(ctx, selected, &ts);
+    sel_ok = selected_armed && ts.ok > 0 && ts.fail == 0;
+    sel_pending = selected_armed && ts.ok == 0 && ts.fail == 0;
+    sel_fail = selected_armed && ts.fail > 0;
 
-    effective = armed && target != NULL && st.ok > 0 && st.fail == 0;
+    effective = armed && target != NULL && st.ok > 0 && st.fail == 0 && st.pending == 0;
     failed_now = armed && st.fail > 0;
     pending = armed && !effective && !failed_now;
     stopped = !armed && !g_stop_failed && !g_last_attempt_failed &&
               (g_stopped || g_ever_armed || g_stop_pending);
 
-    show_last_fail = g_last_attempt_failed || failed_now;
+    show_last_fail = g_last_attempt_failed || failed_now || sel_fail;
     if (stopped) show_last_fail = false;
     if (show_last_fail) {
-        if (failed_now && !(g_last_attempt_failed && g_last_failed_hwnd == target))
-            fail_hwnd = target;
-        else
+        if (selected != NULL && selected_armed && sel_fail)
+            fail_hwnd = selected;
+        else if (g_last_attempt_failed && g_last_failed_hwnd != NULL)
             fail_hwnd = g_last_failed_hwnd;
+        else if (failed_now)
+            fail_hwnd = notify_find_target(ctx, 2);
+        if (fail_hwnd == NULL && failed_now) fail_hwnd = target;
     }
 
-    out->has_effective = effective;
-    out->effective_hwnd = effective ? target : NULL;
-    out->selected_is_effective = effective && selected != NULL && target == selected;
-    out->pending_hwnd = pending ? target : NULL;
-    out->selected_is_pending = pending && selected != NULL && target == selected;
+    out->active_count = st.active;
+    out->ok_count = st.ok;
+    out->pending_count = st.pending;
+    out->fail_count = st.fail;
+    out->has_effective = armed && st.ok > 0;
+    out->selected_is_effective = sel_ok;
+    out->selected_is_pending = sel_pending;
+    out->effective_hwnd = sel_ok ? selected
+                        : (out->has_effective ? (notify_find_target(ctx, 1) != NULL
+                                              ? notify_find_target(ctx, 1) : target)
+                                              : NULL);
+    out->pending_hwnd = sel_pending ? selected
+                       : (pending ? (notify_find_target(ctx, 3) != NULL
+                                    ? notify_find_target(ctx, 3) : target)
+                                  : NULL);
     out->attempt_hwnd = g_attempt_hwnd;
     out->last_attempt_failed = show_last_fail;
     out->last_failure_hwnd = show_last_fail ? fail_hwnd : NULL;
     out->stop_pending = armed && g_stop_pending && !g_stop_failed;
     out->stop_failed = g_stop_failed;
     if (show_last_fail) {
-        if (g_last_attempt_failed && fail_hwnd == g_last_failed_hwnd &&
-            g_last_failure_detail[0] != L'\0') {
+        if (selected != NULL && selected_armed && sel_fail) {
+            build_guard_failure_detail(&ts, out->failure_detail,
+                                       ARRAYSIZE(out->failure_detail));
+        }
+        else if (g_last_attempt_failed && fail_hwnd == g_last_failed_hwnd &&
+                 g_last_failure_detail[0] != L'\0') {
             StringCchCopyW(out->failure_detail, ARRAYSIZE(out->failure_detail),
                            g_last_failure_detail);
         }
         else if (failed_now) {
-            build_guard_failure_detail(&st, out->failure_detail,
-                                       ARRAYSIZE(out->failure_detail));
+            if (fail_hwnd != NULL) {
+                struct guard_status_snapshot fst;
+                ZeroMemory(&fst, sizeof(fst));
+                guard_get_target_status(ctx, fail_hwnd, &fst);
+                build_guard_failure_detail(&fst, out->failure_detail,
+                                           ARRAYSIZE(out->failure_detail));
+            }
+            else {
+                build_guard_failure_detail(&st, out->failure_detail,
+                                           ARRAYSIZE(out->failure_detail));
+            }
         }
         else if (g_last_failure_detail[0] != L'\0') {
             StringCchCopyW(out->failure_detail, ARRAYSIZE(out->failure_detail),
@@ -285,7 +336,8 @@ static void notify_compute_view(struct context* ctx, HWND selected, struct notif
         StringCchCopyW(out->stop_detail, ARRAYSIZE(out->stop_detail),
                        L"停止尚未确认，请稍候重试。");
     }
-    out->selected_failed = show_last_fail && selected != NULL && fail_hwnd == selected;
+    out->selected_failed = selected != NULL &&
+        ((selected_armed && sel_fail) || (show_last_fail && fail_hwnd == selected));
 
     if (g_stop_failed) {
         out->state = NOTIFY_VIEW_STOP_FAILED;
@@ -374,11 +426,21 @@ void notify_refresh_status(struct context* ctx) {
     }
     else {
         g_ever_armed = true;
-        if (g_last_attempt_failed && target != NULL && target == g_last_failed_hwnd &&
-            st.ok > 0 && st.fail == 0) {
-            g_last_attempt_failed = false;
-            g_last_failed_hwnd = NULL;
-            g_last_failure_detail[0] = L'\0';
+        {
+            bool failed_target_ok = false;
+            if (g_last_attempt_failed && g_last_failed_hwnd != NULL) {
+                struct guard_status_snapshot fst;
+                ZeroMemory(&fst, sizeof(fst));
+                guard_get_target_status(ctx, g_last_failed_hwnd, &fst);
+                failed_target_ok = guard_is_target_armed(ctx, g_last_failed_hwnd) &&
+                                   fst.active > 0 && fst.ok > 0 && fst.fail == 0;
+            }
+            if (failed_target_ok || (g_last_attempt_failed && target != NULL &&
+                                     target == g_last_failed_hwnd && st.ok > 0 && st.fail == 0)) {
+                g_last_attempt_failed = false;
+                g_last_failed_hwnd = NULL;
+                g_last_failure_detail[0] = L'\0';
+            }
         }
         if (st.ok > 0 && st.fail == 0 && !g_last_attempt_failed) {
             g_stopped = false;
@@ -411,35 +473,63 @@ void notify_refresh_status(struct context* ctx) {
                          operation_relation_text(op_target, g_selected_hwnd));
     }
     else if (view.state == NOTIFY_VIEW_PROTECTED) {
-        StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                         L"当前操作：成功（正在保护：%ls）",
-                         operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+        if (view.ok_count > 1) {
+            StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
+                             L"当前操作：成功（正在保护 %d 个窗口）",
+                             view.ok_count);
+        }
+        else {
+            StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
+                             L"当前操作：成功（正在保护：%ls）",
+                             operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+        }
     }
     else if (view.state == NOTIFY_VIEW_FAILED) {
         StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
                          L"当前操作：失败（%ls）", view.failure_detail);
         if (view.has_effective) {
-            StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                             L"当前有效保护：正在保护%ls",
-                             operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            if (view.ok_count > 1) {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护 %d 个窗口",
+                                 view.ok_count);
+            }
+            else {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护%ls",
+                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            }
         }
     }
     else if (view.state == NOTIFY_VIEW_STOPPING) {
         StringCchCopyW(guard_line, ARRAYSIZE(guard_line),
                        L"当前操作：正在停止（停止尚未确认，请稍候重试。）");
         if (view.has_effective) {
-            StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                             L"当前有效保护：正在保护%ls",
-                             operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            if (view.ok_count > 1) {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护 %d 个窗口",
+                                 view.ok_count);
+            }
+            else {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护%ls",
+                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            }
         }
     }
     else if (view.state == NOTIFY_VIEW_STOP_FAILED) {
         StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
                          L"当前操作：停止失败（%ls）", view.stop_detail);
         if (view.has_effective) {
-            StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                             L"当前有效保护：正在保护%ls",
-                             operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            if (view.ok_count > 1) {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护 %d 个窗口",
+                                 view.ok_count);
+            }
+            else {
+                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
+                                 L"当前有效保护：正在保护%ls",
+                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
+            }
         }
     }
     else {
@@ -495,7 +585,9 @@ void notify_refresh_status(struct context* ctx) {
         StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 正在应用保护");
     }
     else if (view.state == NOTIFY_VIEW_PROTECTED) {
-        if (g_selected_hwnd != NULL && view.effective_hwnd == g_selected_hwnd)
+        if (view.ok_count > 1)
+            StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（%d 个窗口）", view.ok_count);
+        else if (g_selected_hwnd != NULL && view.effective_hwnd == g_selected_hwnd)
             StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（所选窗口）");
         else if (g_selected_hwnd != NULL)
             StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（另一窗口）");
@@ -503,7 +595,9 @@ void notify_refresh_status(struct context* ctx) {
             StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功");
     }
     else if (view.state == NOTIFY_VIEW_FAILED) {
-        if (view.has_effective)
+        if (view.has_effective && view.ok_count > 1)
+            StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败（其余 %d 个窗口仍受保护）", view.ok_count);
+        else if (view.has_effective)
             StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败（另一窗口仍受保护）");
         else
             StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败");

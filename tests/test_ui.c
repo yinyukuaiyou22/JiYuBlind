@@ -277,14 +277,41 @@ void tel_event(int level, const char* ev, const char* img, const char* msg,
     g_tel_event_calls++;
 }
 
+#define UI_MAX_GUARD_TARGETS 16
 static bool g_guard_armed = false;
 static HWND g_guard_target = NULL;
 static HWND g_guard_last_armed = NULL;
+static HWND g_guard_targets[UI_MAX_GUARD_TARGETS];
+static int g_guard_target_count = 0;
 static int g_guard_arm_calls = 0;
 static int g_guard_disarm_calls = 0;
 static bool g_reject_arm = false;
 static bool g_disarm_fail = false;
 static bool g_disarm_unconfirmed = false;
+
+static bool ui_guard_has_target(HWND hwnd) {
+    for (int i = 0; i < g_guard_target_count; i++) {
+        if (g_guard_targets[i] == hwnd) return true;
+    }
+    return false;
+}
+static void ui_guard_remove_target(HWND hwnd) {
+    for (int i = 0; i < g_guard_target_count; i++) {
+        if (hwnd == NULL || g_guard_targets[i] == hwnd) {
+            for (int j = i; j + 1 < g_guard_target_count; j++)
+                g_guard_targets[j] = g_guard_targets[j + 1];
+            g_guard_target_count--;
+            i--;
+        }
+    }
+    if (g_guard_target_count == 0) {
+        g_guard_armed = false;
+        g_guard_target = NULL;
+    }
+    else {
+        g_guard_target = g_guard_targets[g_guard_target_count - 1];
+    }
+}
 
 void guard_get_status(struct context* ctx, struct guard_status_snapshot* out) {
     (void)ctx;
@@ -294,47 +321,106 @@ void guard_get_status(struct context* ctx, struct guard_status_snapshot* out) {
         /* 旧目标的迟到结果不属于当前目标：当前目标仍是待确认。 */
         ZeroMemory(out, sizeof(*out));
         out->active = 1;
+        out->pending = 1;
         return;
     }
     *out = g_status_snapshot;
 }
+void guard_get_target_status(struct context* ctx, HWND hwnd, struct guard_status_snapshot* out) {
+    (void)ctx;
+    if (!out) return;
+    ZeroMemory(out, sizeof(*out));
+    if (!g_guard_armed || hwnd == NULL || !ui_guard_has_target(hwnd)) return;
+    out->active = 1;
+    if (g_status_target_hwnd != NULL && g_status_target_hwnd != hwnd) {
+        if (hwnd == g_guard_target) {
+            out->pending = 1;
+        }
+        else if (g_status_snapshot.ok > 0 && g_status_snapshot.fail == 0) {
+            out->ok = 1;
+        }
+        else if (g_status_snapshot.fail > 0) {
+            out->fail = 1;
+        }
+        else {
+            out->pending = 1;
+        }
+        return;
+    }
+    out->ok = g_status_snapshot.ok > 0 ? 1 : 0;
+    out->fail = g_status_snapshot.fail > 0 ? 1 : 0;
+    out->pending = g_status_snapshot.pending > 0 ? 1 :
+        (!out->ok && !out->fail) ? 1 : 0;
+    out->degraded_err = g_status_snapshot.degraded_err;
+    StringCchCopyW(out->fail_img, ARRAYSIZE(out->fail_img), g_status_snapshot.fail_img);
+}
 bool guard_arm_window(struct context* ctx, HWND hwnd) {
     g_guard_arm_calls++;
     if (g_reject_arm || hwnd == NULL) return false;
+    if (!ui_guard_has_target(hwnd)) {
+        if (g_guard_target_count < UI_MAX_GUARD_TARGETS)
+            g_guard_targets[g_guard_target_count++] = hwnd;
+    }
     g_guard_armed = true;
     g_guard_target = hwnd;
     g_guard_last_armed = hwnd;
-    if (ctx) {
-        ctx->guard.armed = true;
-        ctx->guard.target_hwnd = hwnd;
-        ctx->guard.target_pid = 4242;
-    }
+    if (ctx) ctx->guard.armed = true;
     /* 新操作开始后旧结果不能继续挂在当前目标上。 */
     ZeroMemory(&g_status_snapshot, sizeof(g_status_snapshot));
     g_status_snapshot.active = 1;
     g_status_target_hwnd = hwnd;
     return true;
 }
-bool guard_disarm_window(struct context* ctx) {
+bool guard_disarm_window(struct context* ctx, HWND hwnd) {
     g_guard_disarm_calls++;
     if (g_disarm_fail) return false;
     if (g_disarm_unconfirmed) {
         if (ctx) ctx->guard.armed = true;
         return true;
     }
-    g_guard_armed = false;
-    g_guard_target = NULL;
-    if (ctx) {
-        ctx->guard.armed = false;
-        ctx->guard.target_hwnd = NULL;
-        ctx->guard.target_pid = 0;
-    }
+    ui_guard_remove_target(hwnd);
+    if (ctx) ctx->guard.armed = g_guard_armed;
     ZeroMemory(&g_status_snapshot, sizeof(g_status_snapshot));
     g_status_target_hwnd = NULL;
     return true;
 }
-bool guard_is_armed(struct context* ctx) { (void)ctx; return g_guard_armed; }
+bool guard_disarm_all(struct context* ctx) {
+    g_guard_disarm_calls++;
+    if (g_disarm_fail) return false;
+    if (g_disarm_unconfirmed) {
+        if (ctx) ctx->guard.armed = true;
+        return true;
+    }
+    g_guard_target_count = 0;
+    g_guard_armed = false;
+    g_guard_target = NULL;
+    if (ctx) ctx->guard.armed = false;
+    ZeroMemory(&g_status_snapshot, sizeof(g_status_snapshot));
+    g_status_target_hwnd = NULL;
+    return true;
+}
+bool guard_is_armed(struct context* ctx) {
+    (void)ctx;
+    return g_guard_armed && g_guard_target_count > 0;
+}
+int guard_target_count(struct context* ctx) {
+    (void)ctx;
+    return g_guard_armed ? g_guard_target_count : 0;
+}
+bool guard_is_target_armed(struct context* ctx, HWND hwnd) {
+    (void)ctx;
+    return g_guard_armed && hwnd != NULL && ui_guard_has_target(hwnd);
+}
 HWND guard_target_hwnd(struct context* ctx) { (void)ctx; return g_guard_target; }
+int guard_count(struct context* ctx) {
+    (void)ctx;
+    return g_guard_target_count;
+}
+HWND guard_hwnd_at(struct context* ctx, int index) {
+    (void)ctx;
+    if (index < 0 || index >= g_guard_target_count) return NULL;
+    return g_guard_targets[index];
+}
 void guard_tick(struct context* ctx) { (void)ctx; }
 void guard_kick(struct context* ctx) { (void)ctx; }
 
@@ -469,6 +555,7 @@ static void reset_counters(void) {
     g_autostart_ok = true;
     g_main_cmd_count = 0;
     g_guard_armed = false; g_guard_target = NULL; g_guard_last_armed = NULL;
+    g_guard_target_count = 0;
     g_guard_arm_calls = 0; g_guard_disarm_calls = 0; g_reject_arm = false;
     g_disarm_fail = false; g_disarm_unconfirmed = false;
     g_tel_event_calls = 0;
@@ -594,7 +681,7 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     int count = (int)SendMessageW(list, LB_GETCOUNT, 0, 0);
     CHECK(count == 4, "visible non-tool non-empty windows listed (including duplicate and long)");
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
-    CHECK(wcscmp(text, L"选择一个窗口，仅保护该窗口；其他窗口不受影响。") == 0, "unselected hint");
+    CHECK(wcscmp(text, L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。") == 0, "unselected hint");
     CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR, "no default selection after refresh");
     CHECK(IsWindowEnabled(apply) == FALSE, "apply disabled without selection");
     CHECK(SendMessageW(list, LB_GETHORIZONTALEXTENT, 0, 0) > 0, "long title sets horizontal extent");
@@ -614,7 +701,7 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_WINDOWS, LBN_SELCHANGE), (LPARAM)list);
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
     get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 128);
-    CHECK(wcscmp(text, L"点击“应用”仅保护此窗口；其他窗口不受影响。") == 0, "selected hint");
+    CHECK(wcscmp(text, L"点击“应用”保护此窗口；可继续选择其他窗口并行保护。") == 0, "selected hint");
     CHECK(IsWindowEnabled(apply) == TRUE, "apply enabled after selection");
     CHECK(wcscmp(btn, L"应用") == 0, "apply button text when selected");
     CHECK(g_guard_arm_calls == 0 && g_autostart_calls == 0 && g_diag_resched_calls == 0 && g_rebuild_calls == 0,
@@ -624,7 +711,7 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_REFRESH, BN_CLICKED), (LPARAM)GetDlgItem(f.panel, IDC_REFRESH));
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
     CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR, "refresh clears selection");
-    CHECK(wcscmp(text, L"选择一个窗口，仅保护该窗口；其他窗口不受影响。") == 0, "refresh resets hint");
+    CHECK(wcscmp(text, L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。") == 0, "refresh resets hint");
     CHECK(IsWindowEnabled(apply) == FALSE, "refresh disables apply");
 
     // Enter / double-click must not apply; the Apply button must.
@@ -656,18 +743,24 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
     CHECK(wcscmp(btn, L"应用") == 0 && wcsstr(text, L"点击“应用”") != NULL, "cancel restores apply state");
 
-    // Switch protection to another row.
+    // Add another row to the protection roster without dropping row 0.
     SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
     CHECK(g_guard_arm_calls == 2 && g_guard_target == g_list_windows[0], "protect row 0 again");
     SendMessageW(list, LB_SETCURSEL, 1, 0);
     SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_WINDOWS, LBN_SELCHANGE), (LPARAM)list);
     get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 128);
-    CHECK(wcscmp(btn, L"应用") == 0, "different row shows apply while another window protected");
+    get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
+    CHECK(wcscmp(btn, L"应用") == 0 && wcsstr(text, L"当前已保护 1 个窗口") != NULL,
+          "different row shows apply while another window protected");
     SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
-    CHECK(g_guard_arm_calls == 3 && g_guard_target == g_list_windows[1], "apply switches protected target");
+    CHECK(g_guard_arm_calls == 3 && g_guard_target == g_list_windows[1] &&
+          guard_target_count(&f.ctx) == 2 &&
+          guard_is_target_armed(&f.ctx, g_list_windows[0]) &&
+          guard_is_target_armed(&f.ctx, g_list_windows[1]),
+          "apply adds protected target instead of replacing the previous window");
     // Simulate target closure/status refresh: panel update resets button, keeps selection.
-    g_guard_armed = false; g_guard_target = NULL;
-    f.ctx.guard.armed = false; f.ctx.guard.target_hwnd = NULL;
+    g_guard_armed = false; g_guard_target = NULL; g_guard_target_count = 0;
+    f.ctx.guard.armed = false;
     SendMessageW(f.panel, WM_JYB_PANEL_UPDATE, 0, 0);
     get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 128);
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
@@ -691,7 +784,7 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
     get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 128);
     CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR, "reopen clears selection");
-    CHECK(wcscmp(text, L"选择一个窗口，仅保护该窗口；其他窗口不受影响。") == 0, "reopen resets hint");
+    CHECK(wcscmp(text, L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。") == 0, "reopen resets hint");
     CHECK(IsWindowEnabled(apply) == FALSE && wcscmp(btn, L"应用") == 0, "reopen disables apply");
 
     // Target window closed before refresh: it disappears, no auto-selection.
@@ -719,7 +812,7 @@ static void test_empty_and_list_behavior(const wchar_t* root) {
     get_item_text(f.panel, IDC_SCOPE_HINT, text, 512);
     CHECK(wcsstr(status, L"更新：发现新版本 v9.9.9") != NULL, "status area shows update text");
     CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == 1, "status refresh keeps selection");
-    CHECK(wcscmp(text, L"点击“应用”仅保护此窗口；其他窗口不受影响。") == 0, "status refresh keeps scope hint");
+    CHECK(wcscmp(text, L"点击“应用”保护此窗口；可继续选择其他窗口并行保护。") == 0, "status refresh keeps scope hint");
     CHECK(IsWindowEnabled(apply) == TRUE, "status refresh keeps apply enabled for selection");
 
     // Panel close button (X) hides rather than exits.
@@ -1604,7 +1697,7 @@ static void test_keyboard_message_loop(const wchar_t* root) {
     get_item_text(s.panel, IDC_SCOPE_HINT, text, 512);
     CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR && IsWindowEnabled(apply) == FALSE,
           "selected panel reopens with selection cleared and apply disabled");
-    CHECK(wcscmp(text, L"选择一个窗口，仅保护该窗口；其他窗口不受影响。") == 0,
+    CHECK(wcscmp(text, L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。") == 0,
           "selected reopen hint resets");
 
     // Hide/reopen while the apply button owns focus: selection is cleared and
@@ -2454,8 +2547,8 @@ static void test_round5_state_matrix(const wchar_t* root) {
     int arms_before_close = g_guard_arm_calls;
     int disarm_before_close = g_guard_disarm_calls;
     DestroyWindow(wa);
-    g_guard_armed = false; g_guard_target = NULL;
-    f.ctx.guard.armed = false; f.ctx.guard.target_hwnd = NULL; f.ctx.guard.target_pid = 0;
+    g_guard_armed = false; g_guard_target = NULL; g_guard_target_count = 0;
+    f.ctx.guard.armed = false;
     ZeroMemory(&g_status_snapshot, sizeof(g_status_snapshot));
     g_status_target_hwnd = NULL;
     PostMessageW(lilith, WM_JYB_STATUS, 0, 0);
@@ -2479,7 +2572,7 @@ static void test_round5_state_matrix(const wchar_t* root) {
     MATRIX_TEXT();
     CHECK(SendMessageW(list, LB_GETCOUNT, 0, 0) == 2 &&
           SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR && IsWindowEnabled(apply) == FALSE &&
-          wcscmp(hint, L"选择一个窗口，仅保护该窗口；其他窗口不受影响。") == 0 &&
+          wcscmp(hint, L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。") == 0 &&
           g_guard_arm_calls == arms_before_close && g_guard_disarm_calls == disarm_before_close &&
           wcsstr(status, L"当前操作：已停止") != NULL && wcsstr(g_tray_tip, L"已停止") != NULL,
           "matrix refresh after close does not auto-select or operate another window");
@@ -2517,7 +2610,23 @@ static void test_round5_state_matrix(const wchar_t* root) {
     CHECK(wcsstr(status, L"当前操作：成功") != NULL && wcsstr(status, L"当前所选窗口") != NULL &&
           wcsstr(hint, L"正在保护此窗口") != NULL,
           "matrix new C result becomes success only for C");
+    // B was protected in parallel with C: selecting B shows cancel, removing B keeps C.
     MATRIX_SELECT(wb);
+    MATRIX_TEXT();
+    CHECK(guard_is_armed(&f.ctx) && guard_target_count(&f.ctx) == 2 &&
+          guard_is_target_armed(&f.ctx, wb) && guard_is_target_armed(&f.ctx, wc) &&
+          wcsstr(hint, L"正在保护此窗口") != NULL && wcscmp(btn, L"取消保护") == 0,
+          "matrix selecting B while B and C both protected shows cancel state");
+    MATRIX_CLICK_APPLY();
+    g_status_snapshot.active = 1; g_status_snapshot.ok = 1; g_status_snapshot.fail = 0;
+    g_status_target_hwnd = wc;
+    notify_refresh_status(&f.ctx);
+    MATRIX_LOG("s6_b_cancelled_c_remains");
+    MATRIX_TEXT();
+    CHECK(guard_is_armed(&f.ctx) && guard_target_count(&f.ctx) == 1 &&
+          !guard_is_target_armed(&f.ctx, wb) && guard_is_target_armed(&f.ctx, wc) &&
+          wcsstr(status, L"当前操作：成功") != NULL && wcscmp(btn, L"应用") == 0,
+          "matrix removing B keeps C protected");
     MATRIX_CLICK_APPLY();
     MATRIX_LOG("s6_b_new_pending");
     MATRIX_TEXT();
@@ -2702,6 +2811,94 @@ static void test_round6_duplicate_lifecycle(const wchar_t* root) {
     CHECK(g_tel_event_calls == 0, "round6 duplicate lifecycle emits no local telemetry events");
     CHECK(dir_entry_count(f.dir) == 1, "round6 duplicate lifecycle leaves no extra local files");
     free(ini_before);
+    fixture_destroy(&f);
+    destroy_list_windows();
+}
+
+static void test_multi_window_roster(const wchar_t* root) {
+    reset_counters();
+    g_list_window_count = 0;
+    HWND wa = create_fake_popup(L"并行窗口 A", 60, 60, 5101, L"示例应用A.exe");
+    HWND wb = create_fake_popup(L"并行窗口 B", 260, 60, 5102, L"示例应用B.exe");
+    g_list_windows[g_list_window_count++] = wa;
+    g_list_windows[g_list_window_count++] = wb;
+
+    struct fixture f;
+    fixture_init(&f, root, L"multi_roster", NULL, false);
+    HWND lilith = create_lilith_window(&f.ctx);
+    CHECK(lilith != NULL, "multi roster real main window created");
+    f.ctx.window_hwnd = lilith;
+    open_panel_keyboard(&f);
+    HWND list = GetDlgItem(f.panel, IDC_WINDOWS);
+    HWND apply = GetDlgItem(f.panel, IDC_APPLY_CHANGE);
+    wchar_t status[1024], hint[512], btn[64];
+    int ra = find_row_by_hwnd(list, wa), rb = find_row_by_hwnd(list, wb);
+    CHECK(ra >= 0 && rb >= 0, "multi roster rows map to A/B");
+
+    // Add A, then add B without dropping A.
+    select_row_and_notify(&f, list, ra);
+    SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
+    g_status_snapshot.active = 1; g_status_snapshot.ok = 1; g_status_snapshot.fail = 0;
+    g_status_target_hwnd = wa;
+    notify_refresh_status(&f.ctx);
+    select_row_and_notify(&f, list, rb);
+    get_item_text(f.panel, IDC_SCOPE_HINT, hint, 512);
+    CHECK(wcsstr(hint, L"当前已保护 1 个窗口") != NULL && wcscmp(btn, L"应用") == 0,
+          "second window shows apply while first stays protected");
+    SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
+    pump_dialog(f.panel, 30);
+    CHECK(g_guard_arm_calls == 2 && guard_target_count(&f.ctx) == 2 &&
+          guard_is_target_armed(&f.ctx, wa) && guard_is_target_armed(&f.ctx, wb),
+          "applying second window keeps both windows protected");
+    g_status_snapshot.active = 2; g_status_snapshot.ok = 2; g_status_snapshot.fail = 0;
+    g_status_snapshot.pending = 0;
+    g_status_target_hwnd = wb;
+    notify_refresh_status(&f.ctx);
+    pump_dialog(f.panel, 30);
+    get_item_text(f.panel, IDC_PROTECT_STATUS, status, 1024);
+    get_item_text(f.panel, IDC_SCOPE_HINT, hint, 512);
+    get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 64);
+    CHECK(wcsstr(status, L"当前操作：成功（正在保护 2 个窗口）") != NULL &&
+          wcsstr(g_tray_tip, L"保护成功（2 个窗口）") != NULL,
+          "status and tray tip show parallel protection count");
+    CHECK(wcsstr(hint, L"当前共保护 2 个窗口") != NULL && wcscmp(btn, L"取消保护") == 0,
+          "selected protected window hint shows total protected count");
+
+    // Removing B keeps A protected.
+    SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
+    pump_dialog(f.panel, 30);
+    g_status_snapshot.active = 1; g_status_snapshot.ok = 1; g_status_snapshot.fail = 0;
+    g_status_target_hwnd = wa;
+    notify_refresh_status(&f.ctx);
+    pump_dialog(f.panel, 30);
+    get_item_text(f.panel, IDC_PROTECT_STATUS, status, 1024);
+    get_item_text(f.panel, IDC_SCOPE_HINT, hint, 512);
+    get_item_text(f.panel, IDC_APPLY_CHANGE, btn, 64);
+    CHECK(guard_is_armed(&f.ctx) && guard_target_count(&f.ctx) == 1 &&
+          !guard_is_target_armed(&f.ctx, wb) && guard_is_target_armed(&f.ctx, wa),
+          "removing B keeps A protected");
+    CHECK(wcsstr(status, L"当前操作：成功") != NULL && wcscmp(btn, L"应用") == 0 &&
+          wcsstr(hint, L"当前已保护 1 个窗口") != NULL,
+          "panel returns to apply state for removed B while A remains protected");
+
+    // Re-add B and stop all via tray/menu ID_STOP_PROTECT.
+    SendMessageW(f.panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
+    pump_dialog(f.panel, 30);
+    CHECK(guard_target_count(&f.ctx) == 2, "re-adding B restores two protected windows");
+    g_status_snapshot.active = 2; g_status_snapshot.ok = 2; g_status_snapshot.fail = 0;
+    g_status_target_hwnd = wb;
+    notify_refresh_status(&f.ctx);
+    int disarm_before = g_guard_disarm_calls;
+    SendMessageW(lilith, WM_COMMAND, MAKEWPARAM(ID_STOP_PROTECT, 0), 0);
+    pump_dialog(f.panel, 30);
+    get_item_text(f.panel, IDC_PROTECT_STATUS, status, 1024);
+    CHECK(g_guard_disarm_calls == disarm_before + 1 && !guard_is_armed(&f.ctx) &&
+          guard_target_count(&f.ctx) == 0,
+          "tray stop protection clears all roster windows");
+    CHECK(wcsstr(status, L"当前操作：已停止") != NULL && wcsstr(g_tray_tip, L"已停止") != NULL,
+          "stopping all windows shows stopped status");
+
+    DestroyWindow(lilith);
     fixture_destroy(&f);
     destroy_list_windows();
 }
@@ -3570,6 +3767,7 @@ int main(int argc, char** argv) {
     test_selection_staleness(root);
     test_operation_status_feedback(root);
     test_round5_state_matrix(root);
+    test_multi_window_roster(root);
     test_round6_duplicate_lifecycle(root);
     test_preferences_keyboard_message_loop(root);
     test_gdi_user_stability(root);

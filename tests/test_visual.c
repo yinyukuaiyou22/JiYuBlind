@@ -159,8 +159,18 @@ static bool g_vis_armed = false;
 static HWND g_vis_target = NULL;
 static bool g_vis_reject_arm = false;
 static struct guard_status_snapshot g_vis_status;
-bool guard_is_armed(struct context* ctx) { (void)ctx; return g_vis_armed; }
+bool guard_is_armed(struct context* ctx) { (void)ctx; return g_vis_armed && g_vis_target != NULL; }
+int guard_target_count(struct context* ctx) { (void)ctx; return g_vis_armed && g_vis_target != NULL ? 1 : 0; }
+bool guard_is_target_armed(struct context* ctx, HWND hwnd) {
+    (void)ctx;
+    return g_vis_armed && g_vis_target != NULL && hwnd == g_vis_target;
+}
 HWND guard_target_hwnd(struct context* ctx) { (void)ctx; return g_vis_target; }
+int guard_count(struct context* ctx) { (void)ctx; return g_vis_armed && g_vis_target ? 1 : 0; }
+HWND guard_hwnd_at(struct context* ctx, int index) {
+    (void)ctx;
+    return (index == 0 && g_vis_armed) ? g_vis_target : NULL;
+}
 bool guard_arm_window(struct context* ctx, HWND hwnd) {
     (void)ctx;
     if (g_vis_reject_arm || hwnd == NULL) return false;
@@ -170,7 +180,14 @@ bool guard_arm_window(struct context* ctx, HWND hwnd) {
     g_vis_status.active = 1;
     return true;
 }
-bool guard_disarm_window(struct context* ctx) {
+bool guard_disarm_window(struct context* ctx, HWND hwnd) {
+    (void)ctx; (void)hwnd;
+    g_vis_armed = false;
+    g_vis_target = NULL;
+    ZeroMemory(&g_vis_status, sizeof(g_vis_status));
+    return true;
+}
+bool guard_disarm_all(struct context* ctx) {
     (void)ctx;
     g_vis_armed = false;
     g_vis_target = NULL;
@@ -180,6 +197,12 @@ bool guard_disarm_window(struct context* ctx) {
 void guard_get_status(struct context* ctx, struct guard_status_snapshot* out) {
     (void)ctx;
     if (out) *out = g_vis_status;
+}
+void guard_get_target_status(struct context* ctx, HWND hwnd, struct guard_status_snapshot* out) {
+    (void)ctx;
+    if (!out) return;
+    if (g_vis_armed && hwnd != NULL && hwnd == g_vis_target) *out = g_vis_status;
+    else ZeroMemory(out, sizeof(*out));
 }
 
 static bool make_dir(const wchar_t* path) {

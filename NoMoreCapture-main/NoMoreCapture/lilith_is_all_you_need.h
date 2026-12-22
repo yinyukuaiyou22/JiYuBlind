@@ -94,9 +94,9 @@ struct decoy_ctx {
 };
 
 
-/* ---- 亲和性对账模块（guard.c）：白名单按进程记账，见 guard.h 顶部注释 ---- */
+/* ---- 亲和性对账模块（guard.c）：多窗口保护名单，见 guard.h 顶部注释 ---- */
 #define GUARD_MAX_ENTRIES 128
-#define GUARD_MAX_PIDS     64
+#define GUARD_MAX_PIDS     128
 
 struct guard_entry {
     HWND    hwnd;             /* 最近一次绑定到的窗口（可能已销毁） */
@@ -116,18 +116,13 @@ struct guard_pid_state {
 };
 
 struct guard_ctx {
+    /* 当前受保护目标名单（按 HWND 精确记账，可同时保护多个窗口） */
     struct guard_entry entries[GUARD_MAX_ENTRIES];
     int  count;
 
     /* 上次成功应用的保护范围：仅保留记录，不再自动恢复 */
     wchar_t saved_exes[GUARD_MAX_ENTRIES][MAX_PATH];
     int saved_exe_count;
-
-    /* 当前唯一受保护的目标窗口（单窗口保护：按 HWND 精确记账） */
-    HWND  target_hwnd;
-    DWORD target_pid;
-    DWORD target_want;
-    wchar_t target_exe[MAX_PATH];
 
     struct guard_pid_state pids[GUARD_MAX_PIDS];
 

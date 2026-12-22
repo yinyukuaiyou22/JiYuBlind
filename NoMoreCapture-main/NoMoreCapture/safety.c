@@ -221,6 +221,11 @@ bool safety_confirm_exit(struct context* ctx, HWND owner) {
             L"退出后会撤销保护，确定退出吗？",
             (unsigned long)st.degraded_err);
     }
+    else if (st.active > 1) {
+        StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
+            L"当前正在保护 %d 个窗口。\n退出后会撤销保护，确定退出吗？",
+            st.active);
+    }
     else {
         StringCchCopyW(text, sizeof(text) / sizeof(text[0]),
             L"当前正在保护所选窗口。\n退出后会撤销保护，确定退出吗？");
