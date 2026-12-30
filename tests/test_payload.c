@@ -140,7 +140,13 @@ int main(void) {
     CHECK(InterlockedCompareExchange(&g_guard_started, 0, 0) == 0, "guard thread exited after last release");
     CHECK(InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0, "guard desire cleared after last release");
 
-    // Removing multiple targets at once works as well.
+    // With the previous worker stopped, a failed release must not strand the
+    // state lock. The next two-window case must still complete normally.
+    DestroyWindow(c);
+    args.hwnd = (ULONGLONG)(ULONG_PTR)c;
+    CHECK(JybMaintain(&args) != 1, "release rejects destroyed window");
+
+    // Repeat in the opposite release order (A first, then B).
     args.hwnd = (ULONGLONG)(ULONG_PTR)a;
     args.affinity = WDA_EXCLUDEFROMCAPTURE;
     CHECK(JybMaintain(&args) == 1, "protect A again");
@@ -163,20 +169,23 @@ int main(void) {
         if (l != NULL) {
             args.hwnd = (ULONGLONG)(ULONG_PTR)l;
             args.affinity = WDA_EXCLUDEFROMCAPTURE;
-            CHECK(JybMaintain(&args) == 1, "protect layered window succeeds");
+            DWORD result = JybMaintain(&args);
+            if (result != 1) printf("INFO layered apply result=0x%lx\n", (unsigned long)result);
+            CHECK(result == 1, "protect layered window succeeds");
             CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "layered window protected");
             Sleep(200);
             CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "guard keeps layered window protected");
             args.affinity = WDA_NONE;
             CHECK(JybMaintain(&args) == 1, "release layered window succeeds");
-            CHECK(affinity_of(l) == WDA_NONE, "layered window restored");
+            DWORD restored = affinity_of(l);
+            if (restored != WDA_NONE) printf("INFO layered release affinity=0x%lx\n", (unsigned long)restored);
+            CHECK(restored == WDA_NONE, "layered window restored");
             DestroyWindow(l);
         }
     }
 
     DestroyWindow(a);
     DestroyWindow(b);
-    DestroyWindow(c);
     printf("test_payload: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

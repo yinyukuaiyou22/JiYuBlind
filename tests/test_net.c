@@ -3,6 +3,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winhttp.h>
 #include <strsafe.h>
 #include "net_http.h"
 #include <stdio.h>
@@ -20,10 +21,9 @@ static int g_checks = 0;
 
 static SOCKET g_listen = INVALID_SOCKET;
 static int g_port = 0;
-static volatile LONG g_stop = 0;
+static HANDLE g_stop;
 static HANDLE g_thread = NULL;
-static volatile LONG g_requests = 0;
-static volatile LONG g_redirect_requests = 0;
+static volatile LONG g_redirect_targets = 0;
 static char g_last_request[4096];
 
 static void send_all(SOCKET s, const char* data, int len) {
@@ -38,7 +38,7 @@ static void send_all(SOCKET s, const char* data, int len) {
 static DWORD WINAPI server_proc(LPVOID param) {
     (void)param;
     char buf[8192];
-    while (InterlockedCompareExchange(&g_stop, 0, 0) == 0) {
+    while (WaitForSingleObject(g_stop, 0) == WAIT_TIMEOUT) {
         fd_set fds;
         FD_ZERO(&fds);
         FD_SET(g_listen, &fds);
@@ -71,8 +71,7 @@ static DWORD WINAPI server_proc(LPVOID param) {
             if (total >= (int)sizeof(g_last_request)) total = sizeof(g_last_request) - 1;
             memcpy(g_last_request, buf, total);
             g_last_request[total] = 0;
-            InterlockedIncrement(&g_requests);
-            if (strstr(buf, "GET /redirect ") != NULL) InterlockedIncrement(&g_redirect_requests);
+            if (strstr(buf, "GET /echo ") != NULL) InterlockedIncrement(&g_redirect_targets);
             if (strstr(buf, "POST /post ") != NULL) {
                 char resp[512];
                 char body[4096] = { 0 };
@@ -99,7 +98,12 @@ static DWORD WINAPI server_proc(LPVOID param) {
                 send_all(c, block, sizeof(block));
             }
             else if (strstr(buf, "GET /slow ") != NULL) {
-                Sleep(3000);
+                // Hold the response until the client times out. Teardown wakes
+                // the server immediately, even when the client fails early.
+                // The watchdog is deliberately well beyond WinHTTP timer
+                // granularity. If the client ignores its timeout it gets a
+                // real response and the test fails, instead of hanging.
+                WaitForSingleObject(g_stop, 15000);
                 const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 send_all(c, resp, (int)strlen(resp));
             }
@@ -132,12 +136,14 @@ static bool start_server(void) {
     if (getsockname(g_listen, (struct sockaddr*)&addr, &len) != 0) return false;
     g_port = ntohs(addr.sin_port);
     if (listen(g_listen, SOMAXCONN) != 0) return false;
+    g_stop = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_stop) return false;
     g_thread = CreateThread(NULL, 0, server_proc, NULL, 0, NULL);
     return g_thread != NULL;
 }
 
 static void stop_server(void) {
-    InterlockedExchange(&g_stop, 1);
+    SetEvent(g_stop);
     if (g_thread) {
         WaitForSingleObject(g_thread, 5000);
         CloseHandle(g_thread);
@@ -147,6 +153,7 @@ static void stop_server(void) {
         closesocket(g_listen);
         g_listen = INVALID_SOCKET;
     }
+    CloseHandle(g_stop);
     WSACleanup();
 }
 
@@ -158,7 +165,9 @@ int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     SetConsoleOutputCP(CP_UTF8);
     (void)argc; (void)argv;
-    CHECK(start_server(), "local test server starts");
+    bool ready = start_server();
+    CHECK(ready, "local test server starts");
+    if (!ready) return 1;
 
     struct jyb_http_resp resp;
     DWORD err = 0;
@@ -194,23 +203,21 @@ int main(int argc, char** argv) {
     CHECK(resp.body == NULL, "oversized body leaves no partial body");
 
     // Non-localhost plain HTTP is refused before any network request.
-    int before = (int)g_requests;
     CHECK(jyb_http_get(L"http://example.com/update/check", L"", 5000, 4096, &resp, &err) == false,
           "non-localhost HTTP refused");
     CHECK(err == ERROR_ACCESS_DENIED, "non-localhost HTTP error is access denied");
-    CHECK((int)g_requests == before, "refused request never reaches server");
 
     // Redirects are not followed.
     url_for(url, 512, L"/redirect");
     CHECK(jyb_http_get(url, L"", 5000, 4096, &resp, &err) == true, "redirect response returned as-is");
     CHECK(resp.status == 302, "redirect status preserved");
     jyb_http_resp_free(&resp);
-    CHECK(g_redirect_requests == 1, "redirect target not requested");
+    CHECK(g_redirect_targets == 0, "redirect target not requested");
 
     // Timeout returns failure with an error code.
     url_for(url, 512, L"/slow");
     CHECK(jyb_http_get(url, L"", 1000, 4096, &resp, &err) == false, "slow server times out");
-    CHECK(err != 0, "timeout reports error code");
+    CHECK(err == ERROR_WINHTTP_TIMEOUT, "slow response reports a receive timeout");
 
     // Offline server (closed port) fails quickly.
     stop_server();

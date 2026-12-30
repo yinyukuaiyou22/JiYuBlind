@@ -204,17 +204,25 @@ int main(int argc, char** argv) {
     unsigned char* old_pixels = ctx.img_pixels;
     int old_w = ctx.img_x, old_h = ctx.img_y;
     unsigned char first_pixel[4];
+    CHECK(old_pixels != NULL, "seed image supplies pixels for rollback");
+    if (!old_pixels) {
+        teardown_ctx(&ctx, dc);
+        remove_tree(dir);
+        return 1;
+    }
     memcpy(first_pixel, old_pixels, 4);
+    ctx.window_width = old_w;
+    ctx.window_height = old_h;
     // Simulate control_panel.c having written new edit values before calling rebuild.
     StringCchCopyW(ctx.background_path, MAX_PATH, missing_path);
     ctx.scale_percent = 150;
     CHECK(rebuild_background(&ctx) == false, "rebuild rejects missing image");
     CHECK(ctx.img_pixels == old_pixels && ctx.img_x == old_w && ctx.img_y == old_h,
           "failed rebuild preserves old pixels and dimensions");
-    CHECK(memcmp(ctx.img_pixels, first_pixel, 4) == 0, "old pixel content untouched");
+    CHECK(ctx.img_pixels && memcmp(ctx.img_pixels, first_pixel, 4) == 0, "old pixel content untouched");
     CHECK(wcscmp(ctx.background_path, bmp_path) == 0 && ctx.scale_percent == 100,
           "failed rebuild restores committed path/scale");
-    CHECK(ctx.window_width == 0 || ctx.window_height == 0 || ctx.window_width == old_w,
+    CHECK(ctx.window_width == old_w && ctx.window_height == old_h,
           "window size not corrupted on failed rebuild");
     // Retry with valid new image succeeds and swaps DIB.
     StringCchCopyW(ctx.background_path, MAX_PATH, bmp_path);

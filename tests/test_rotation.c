@@ -224,6 +224,7 @@ int main(int argc, char** argv) {
     char out_t[40] = { 0 };
     CHECK(diag_build_body(&ctx, &body, &body_len, &out_lines, out_t, sizeof(out_t)),
           "diag build body succeeds on real rotated logs");
+    CHECK(body != NULL, "diagnostic build returns a body");
     if (body != NULL) {
         char latest[64];
         StringCchPrintfA(latest, sizeof(latest), "\"a\":%ld,", last_seq);
@@ -272,6 +273,7 @@ int main(int argc, char** argv) {
     // Next build after checkpoint has no new records: only snapshot line.
     CHECK(diag_build_body(&ctx, &body, &body_len, &out_lines, out_t, sizeof(out_t)),
           "second diag build succeeds after checkpoint");
+    CHECK(body != NULL, "diagnostic build returns a body");
     if (body != NULL) {
         CHECK(out_lines == 1 && count_lines(body, body_len) == 1,
               "checkpoint leaves only one snapshot line when no new records exist");
@@ -303,6 +305,7 @@ int main(int argc, char** argv) {
         }
         CHECK(diag_build_body(&ctx, &body, &body_len, &out_lines, out_t, sizeof(out_t)),
               "diag build body succeeds after synthetic panel log");
+        CHECK(body != NULL, "diagnostic build returns a body");
         if (body != NULL) {
             CHECK(strstr(body, "\"img\":\"FakeAppA.exe\"") != NULL &&
                   strstr(body, "\"a\":7") != NULL,

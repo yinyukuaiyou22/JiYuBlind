@@ -22,14 +22,22 @@ for (let i = 0; i < 512; i++) exe += String.fromCharCode(65 + (i % 26));
 const exeBuf = Buffer.from(exe, 'utf8');
 const exeSha = crypto.createHash('sha256').update(exeBuf).digest('hex');
 
+// Read the release version independently of the production comparison code.
+const headerPath = path.join(__dirname, '../NoMoreCapture-main/NoMoreCapture/telemetry.h');
+const version = fs.readFileSync(headerPath, 'utf8')
+  .match(/^#define\s+JYB_VERSION_STR\s+"(\d+\.\d+\.\d+)"/m)?.[1];
+if (!version) throw new Error('expected a three-part JYB_VERSION_STR');
+const [major, minor, patch] = version.split('.');
+const next = [major, minor, Number(patch) + 1].join('.');
+
 function makeManifest(overrides) {
   const obj = Object.assign({
-    version: '1.2.4',
+    version: next,
     channel: 'friends',
     arch,
     sha256: exeSha,
     size: exeBuf.length,
-    notice: '测试公告 v1.2.4',
+    notice: '测试公告 v' + next,
     notes: 'test notes',
     check_interval_min: 60,
   }, overrides || {});
@@ -53,12 +61,12 @@ function cString(text) {
 }
 
 const mAvail = makeManifest({});
-const mCurrent = makeManifest({ version: '1.2.3', notice: 'current' });
+const mCurrent = makeManifest({ version, notice: 'current' });
 const mWrongChannel = makeManifest({ channel: 'other' });
 const mWrongArch = makeManifest({ arch: arch === 'x64' ? 'x86' : 'x64' });
 const mBadSize = makeManifest({ size: 0 });
 const mBadSha = makeManifest({ sha256: '00' });
-const mMissing = JSON.stringify({ version: '1.2.4', channel: 'friends', arch });
+const mMissing = JSON.stringify({ version: next, channel: 'friends', arch });
 const badSig = Buffer.alloc(64, 0).toString('base64');
 
 const vectors = [
@@ -72,6 +80,7 @@ const vectors = [
 ];
 
 let header = '// Generated test vectors; not part of the product.\n#pragma once\n';
+header += `#define TEST_NEXT_VERSION L"${next}"\n`;
 header += `#define TEST_EXE_STR ${cString(exe)}\n`;
 header += `#define TEST_EXE_SHA "${exeSha}"\n`;
 header += `#define TEST_EXE_SIZE ${exeBuf.length}u\n`;

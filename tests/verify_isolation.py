@@ -4,7 +4,7 @@
 Creates a fresh isolated caller directory containing sentinel INI files with
 unique contents plus other sentinel files, records their paths and SHA-256,
 then runs the relevant test binaries under four scenarios:
-  normal, failure, timeout, dual-arch concurrency (plus direct standalone launch).
+  normal, failure, timeout, dual-arch concurrency. Normal cases already launch the binaries directly.
 Every scenario must leave every sentinel path and hash unchanged and must not
 create extra entries in the caller directory.  All files are synthetic; no real
 user configuration or installation directory is ever touched.
@@ -147,8 +147,9 @@ def main():
             ok = ok and detail["timed_out"]
         elif ok_expected_rc == "zero":
             ok = ok and (not detail["timed_out"]) and detail["returncode"] == 0
-        elif ok_expected_rc == "nonzero":
-            ok = ok and (not detail["timed_out"]) and detail["returncode"] not in (0, None)
+        elif ok_expected_rc == "temp_error":
+            ok = (ok and not detail["timed_out"] and detail["returncode"] == 2
+                  and "cannot create isolated temp dir" in detail["stdout"])
         report["scenarios"].append({
             "name": name,
             "ok": bool(ok),
@@ -168,9 +169,12 @@ def main():
         need = [("config", "x64"), ("config", "x86"), ("diag", "x64"), ("diag", "x86"),
                 ("update", "x64")]
         exes = {}
+        toolchains = {}
         for name, arch in need:
             try:
-                pre = run_tests.preflight(arch, [name])
+                if arch not in toolchains:
+                    toolchains[arch] = run_tests.preflight(arch, [n for n, a in need if a == arch])
+                pre = toolchains[arch]
                 exes[(name, arch)] = run_tests.build_test(name, arch, build_dir, pre)
                 log(f"BUILT {name} {arch} -> {exes[(name, arch)]}")
             except run_tests.ToolError as e:
@@ -203,7 +207,7 @@ def main():
             with open(bad_temp, "wb") as f:
                 f.write(b"not a directory")
             d = run_exe(exe, caller, bad_temp)
-            all_ok = add_scenario("failure_config_x64", d, "nonzero") and all_ok
+            all_ok = add_scenario("failure_config_x64", d, "temp_error") and all_ok
 
         # 3) Timeout: kill diag test while its worker threads are running.
         exe = exes.get(("diag", "x64"))
@@ -270,16 +274,6 @@ def main():
                 f"sentinels_unchanged={after_ok}")
             all_ok = all_ok and ok
 
-        # 5) Direct standalone launch (no runner): invoke each exe directly with
-        #    the simulated caller directory as cwd and isolated TEMP/TMP.
-        for name, arch in [("config", "x64"), ("config", "x86")]:
-            exe = exes.get((name, arch))
-            if not exe:
-                continue
-            temp = os.path.join(work, f"standalone_{name}_{arch}_temp")
-            os.makedirs(temp, exist_ok=True)
-            d = run_exe(exe, caller, temp)
-            all_ok = add_scenario(f"standalone_{name}_{arch}", d, "zero") and all_ok
     finally:
         report["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         report["all_ok"] = bool(all_ok)

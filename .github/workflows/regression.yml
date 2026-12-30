@@ -1,0 +1,33 @@
+name: Regression
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [x64, x86, isolation]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Runner and ingest tests
+        if: matrix.suite == 'isolation'
+        run: |
+          python -B tests/test_runner.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node --test server/jyb-ingest/test.js
+      - name: Caller directory isolation
+        if: matrix.suite == 'isolation' && !cancelled()
+        run: python tests/verify_isolation.py
+      - name: Windows regression
+        if: matrix.suite != 'isolation'
+        run: python tests/run_tests.py --arch ${{ matrix.suite }}

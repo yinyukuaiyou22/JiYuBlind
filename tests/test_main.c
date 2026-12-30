@@ -74,7 +74,6 @@ static int g_checks = 0;
 static int g_update_cli_rc = -1;
 static bool g_single_ok = true;
 static bool g_pending = false;
-static bool g_lock_usable = true;
 
 // ---- sequence recording --------------------------------------------------
 static int g_seq = 0;
@@ -92,7 +91,6 @@ static bool g_tray_ok = true;
 
 static void enter_lock_checked(struct context* ctx, const char* where) {
     (void)where;
-    if (!g_lock_usable) return;
     EnterCriticalSection(&ctx->guard.lock);
     LeaveCriticalSection(&ctx->guard.lock);
 }
@@ -218,7 +216,6 @@ static void reset_test(void) {
     g_update_cli_rc = -1;
     g_single_ok = true;
     g_pending = false;
-    g_lock_usable = true;
     g_seq = 0;
     g_seq_init_cs = g_seq_config = g_seq_notify_status = -1;
     g_seq_clean = g_seq_delete_cs = g_seq_panel_show = -1;
