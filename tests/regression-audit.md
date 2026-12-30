@@ -10,6 +10,7 @@
 | `test_ui.c` 中的键盘遍历和状态矩阵 | 正反 Tab 遍历、处理中不得报成功、取消后迟到结果不得恢复成功 | 历史 717 项运行记录焦点和遍历失败，725 项运行有 5 项状态失败。保留真实对话框和命令副作用 |
 | `test_visual.c` 的 `check_child_cb` | 实测可见文本的宽度和高度，避免长文案被截断 | `run9_allx64_x64.log` 报 child text not clipped，后续布局修订后通过。删除外层重复计数，保留测量 |
 | `test_tray.c`、`test_safety.c` | 刷新不得改变面板可见性，全部失败和仅待处理时不得误报成功 | 托盘可见性、`integration_x64_final.log` 的 U3、`run3_safety_x64.log` 的 U5 都曾报错，后续验证通过 |
+| `test_guard.c`、`test_ui.c`、`test_tray.c` 的 60 秒内复发 | 持续的同一事件只提醒一次，解除后重现要再次提醒 | [全屏专项复核 §1.3](../docs/fullscreen-implementation-report.md) 记录了通用去重吞掉新事件的修复。三层分别验证事件产生、通知和托盘请求 |
 | `test_payload.c` 的 layered window restored | 解除成功返回时必须已恢复 | 此次在两种架构观察到原状态残留。保留即时断言，解除和移出名单在同一临界区完成 |
 | `test_net.c` 的慢响应 | 慢响应必须返回接收超时 | 此次 x86 曾在超时前收到成功响应。服务端等客户端收尾事件，另设 15 秒上限，断言精确错误码 |
 
