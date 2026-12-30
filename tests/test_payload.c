@@ -140,7 +140,13 @@ int main(void) {
     CHECK(InterlockedCompareExchange(&g_guard_started, 0, 0) == 0, "guard thread exited after last release");
     CHECK(InterlockedCompareExchange(&g_want_affinity, 0, 0) == 0, "guard desire cleared after last release");
 
-    // Removing multiple targets at once works as well.
+    // With the previous worker stopped, a failed release must not strand the
+    // state lock. The next two-window case must still complete normally.
+    DestroyWindow(c);
+    args.hwnd = (ULONGLONG)(ULONG_PTR)c;
+    CHECK(JybMaintain(&args) != 1, "release rejects destroyed window");
+
+    // Repeat in the opposite release order (A first, then B).
     args.hwnd = (ULONGLONG)(ULONG_PTR)a;
     args.affinity = WDA_EXCLUDEFROMCAPTURE;
     CHECK(JybMaintain(&args) == 1, "protect A again");
@@ -180,7 +186,6 @@ int main(void) {
 
     DestroyWindow(a);
     DestroyWindow(b);
-    DestroyWindow(c);
     printf("test_payload: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

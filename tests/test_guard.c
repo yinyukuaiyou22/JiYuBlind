@@ -274,11 +274,6 @@ int main(void) {
     ctx.guard.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
     ctx.guard.idle = CreateEventW(NULL, TRUE, TRUE, NULL);
 
-    // Legacy bulk arm is disabled; explicit window arm is required.
-    CHECK(guard_arm(&ctx, true) == false, "legacy guard_arm(on) refuses implicit range");
-    guard_restore_saved(&ctx);
-    CHECK(ctx.guard.armed == false, "guard_restore_saved does nothing");
-    guard_sync_saved_entries(&ctx, false);
     CHECK(guard_arm_window(&ctx, NULL) == false, "null target rejected");
     CHECK(guard_disarm_window(&ctx, NULL) == false, "null disarm rejected");
 

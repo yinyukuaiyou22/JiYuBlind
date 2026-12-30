@@ -204,7 +204,12 @@ int main(int argc, char** argv) {
     unsigned char* old_pixels = ctx.img_pixels;
     int old_w = ctx.img_x, old_h = ctx.img_y;
     unsigned char first_pixel[4];
-    if (!old_pixels) return;
+    CHECK(old_pixels != NULL, "seed image supplies pixels for rollback");
+    if (!old_pixels) {
+        teardown_ctx(&ctx, dc);
+        remove_tree(dir);
+        return 1;
+    }
     memcpy(first_pixel, old_pixels, 4);
     ctx.window_width = old_w;
     ctx.window_height = old_h;
