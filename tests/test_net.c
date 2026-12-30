@@ -100,7 +100,10 @@ static DWORD WINAPI server_proc(LPVOID param) {
             else if (strstr(buf, "GET /slow ") != NULL) {
                 // Hold the response until the client times out. Teardown wakes
                 // the server immediately, even when the client fails early.
-                WaitForSingleObject(g_stop, 3000);
+                // The watchdog is deliberately well beyond WinHTTP timer
+                // granularity. If the client ignores its timeout it gets a
+                // real response and the test fails, instead of hanging.
+                WaitForSingleObject(g_stop, 15000);
                 const char* resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
                 send_all(c, resp, (int)strlen(resp));
             }

@@ -2,6 +2,8 @@
 
 所有测试都在仓库外临时目录编译/运行，不修改真实注册表、开机启动、生产端点或用户安装，也不读写调用者当前目录中的文件。
 
+[好测试、删改依据与全量复测口径](regression-audit.md)
+
 ## 运行
 
 要求：Visual Studio 2022（当前测试运行器按 v143 工具集环境验证，含 Windows SDK；产品工程默认工具集为 v145，见[主 README](../NoMoreCapture-main/README.md)“编译”一节）、Python 3、Node.js（仅 update 测试生成一次性测试签名密钥）。
