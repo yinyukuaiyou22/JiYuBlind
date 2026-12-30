@@ -457,30 +457,35 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
     if (args->hwnd == 0) {
         return 0xE0000002u;
     }
+    const DWORD requested = args->affinity;
     target = (HWND)(ULONG_PTR)args->hwnd;
     g_tel_owner = args->owner_pid;
-    if (!SetWindowDisplayAffinity(target, args->affinity)) {
+    /* 解除和移出名单必须相对于持共享锁的刷新原子完成。
+       否则刷新可能在清零后、移除前重新写回旧状态。 */
+    if (requested == 0) AcquireSRWLockExclusive(&g_state_lock);
+    if (!SetWindowDisplayAffinity(target, requested)) {
         err = GetLastError();
-        jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 0, err ? err : 0xE0000003u);
+        if (requested == 0) ReleaseSRWLockExclusive(&g_state_lock);
+        jyb_tel(JYB_TEL_MAINTAIN, requested, 0, err ? err : 0xE0000003u);
         return err ? err : 0xE0000003u;
     }
-    jyb_tel(JYB_TEL_MAINTAIN, args->affinity, 1, 0);
-    if (args->affinity == 0) {
-        jyb_tel(JYB_TEL_STOP, 0, 0, 0);
-        AcquireSRWLockExclusive(&g_state_lock);
+    if (requested == 0) {
         jyb_target_remove_locked(target);
         if (g_target_count == 0) {
             InterlockedExchange(&g_want_affinity, 0);
         }
         ReleaseSRWLockExclusive(&g_state_lock);
+        jyb_tel(JYB_TEL_MAINTAIN, 0, 1, 0);
+        jyb_tel(JYB_TEL_STOP, 0, 0, 0);
         return 1u;
     }
+    jyb_tel(JYB_TEL_MAINTAIN, requested, 1, 0);
     {
         bool added;
         AcquireSRWLockExclusive(&g_state_lock);
         added = jyb_target_add_locked(target);
         if (added) {
-            InterlockedExchange(&g_want_affinity, (LONG)args->affinity);
+            InterlockedExchange(&g_want_affinity, (LONG)requested);
         }
         ReleaseSRWLockExclusive(&g_state_lock);
         if (!added) {
@@ -491,7 +496,7 @@ __declspec(dllexport) DWORD WINAPI JybMaintain(JYB_ARGS* args) {
         /* 守护起不来也不影响这一次已经写成功的亲和性 */
         return 1u;
     }
-    jyb_apply_all(args->affinity);
+    jyb_apply_all(requested);
     jyb_tel_flush_sweep();
     return 1u;
 }
