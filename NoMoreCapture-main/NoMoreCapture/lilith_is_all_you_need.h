@@ -111,8 +111,22 @@ struct guard_pid_state {
     DWORD last_ok;            /* 上一次下发成功的 tick */
     DWORD last_try;
     DWORD last_err;           /* 最近一次失败的错误码（8=分层窗口 WDA 失败） */
+    DWORD generation;         /* 入队时的停止代数；停止后迟到的结果无效 */
+    DWORD job_seq;            /* 队列内作业序号；被更新作业覆盖后旧结果无效 */
     bool  ok;
     volatile LONG pending;
+};
+
+struct guard_scope_ctx {
+    int kind;                 /* 当前 active 的全屏范围异常 */
+    bool active;
+    HWND candidate_hwnd;
+    HWND source_hwnd;
+    DWORD event_id;           /* 每次新异常递增；同一异常持续期间不变 */
+    bool has_closed;          /* 名单窗口关闭后等待用户核对 */
+    HWND closed_hwnd;
+    wchar_t closed_exe[MAX_PATH];
+    DWORD closed_tick;
 };
 
 struct guard_ctx {
@@ -127,6 +141,9 @@ struct guard_ctx {
     struct guard_pid_state pids[GUARD_MAX_PIDS];
 
     bool armed;               /* 用户点过"应用"之后为 true */
+    DWORD generation;         /* 停止全部/重新开始时递增，用于作废迟到结果 */
+    DWORD job_counter;        /* 自增作业序号 */
+    struct guard_scope_ctx scope;
     volatile LONG dirty;      /* WinEvent 合并标记 */
     volatile LONG busy;       /* worker 正在执行一批注入 */
     volatile LONG stop;

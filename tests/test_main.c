@@ -87,6 +87,8 @@ static int g_show_events = 0;
 static int g_mutex_calls = 0;
 static int g_config_calls = 0;
 static int g_clean_calls = 0;
+static bool g_last_single_background = false;
+static bool g_tray_ok = true;
 
 static void enter_lock_checked(struct context* ctx, const char* where) {
     (void)where;
@@ -146,13 +148,14 @@ void WINAPI test_DeleteCriticalSection(LPCRITICAL_SECTION cs) {
 void out(const wchar_t* str, int opt) { (void)str; (void)opt; }
 
 int update_try_command_line(void) { return g_update_cli_rc; }
-bool safety_acquire_single_instance(struct context* ctx) {
+bool safety_acquire_single_instance(struct context* ctx, bool background_mode) {
     g_mutex_calls++;
+    g_last_single_background = background_mode;
     if (!g_single_ok) return false;
     if (ctx) ctx->safety.single_mutex = (HANDLE)(ULONG_PTR)0x4444;
     return true;
 }
-bool update_apply_pending_early(void) { return g_pending; }
+bool update_apply_pending_early(bool background_mode) { (void)background_mode; return g_pending; }
 void config_load(struct context* ctx) {
     g_config_calls++;
     g_seq_config = ++g_seq;
@@ -171,7 +174,7 @@ bool init_panel(struct context* ctx) {
     return true;
 }
 bool init_bmi(struct context* ctx) { (void)ctx; ++g_seq; return true; }
-bool add_tray_icon(struct context* ctx) { (void)ctx; ++g_seq; return true; }
+bool add_tray_icon(struct context* ctx) { (void)ctx; ++g_seq; return g_tray_ok; }
 void notify_init(struct context* ctx) { (void)ctx; ++g_seq; }
 bool init_inject_ctx(struct inject_context* inject_ctx) {
     (void)inject_ctx;
@@ -222,6 +225,8 @@ static void reset_test(void) {
     g_init_cs_calls = g_delete_cs_calls = 0;
     g_show_events = 0;
     g_mutex_calls = g_config_calls = g_clean_calls = 0;
+    g_last_single_background = false;
+    g_tray_ok = true;
 }
 
 int main(int argc, char** argv) {
@@ -263,6 +268,50 @@ int main(int argc, char** argv) {
     CHECK(g_seq_delete_cs > g_seq_clean, "lock released only after cleanup");
     CHECK(g_config_calls == 1 && g_clean_calls == 1, "config_load and cleanup each run once");
     CHECK(g_show_events >= 2, "floating window and panel are shown");
+    CHECK(g_last_single_background == false, "interactive startup passes foreground mode to single instance");
+
+    // ---- 后台/非交互启动：只驻留托盘，不显示任何自身窗口 ----
+    CHECK(jyb_should_start_in_background(L"--background", SW_SHOW, true) == true,
+          "explicit --background flag requests tray-only startup");
+    CHECK(jyb_should_start_in_background(L"\"C:\\Program Files\\JiYuBlind\\JiYuBlind.exe\" --tray", SW_SHOW, true) == true,
+          "--tray flag after quoted path requests tray-only startup");
+    CHECK(jyb_should_start_in_background(L"--minimized", SW_SHOW, true) == true,
+          "--minimized flag requests tray-only startup");
+    CHECK(jyb_should_start_in_background(L"--backgrounding", SW_SHOW, true) == false,
+          "flag match requires whole token");
+    CHECK(jyb_should_start_in_background(L"", SW_SHOW, true) == false,
+          "normal interactive startup stays visible");
+    CHECK(jyb_should_start_in_background(NULL, SW_HIDE, true) == true,
+          "SW_HIDE requests tray-only startup");
+    CHECK(jyb_should_start_in_background(NULL, SW_SHOWMINIMIZED, true) == true,
+          "SW_SHOWMINIMIZED requests tray-only startup");
+    CHECK(jyb_should_start_in_background(NULL, SW_SHOWMINNOACTIVE, true) == true,
+          "SW_SHOWMINNOACTIVE requests tray-only startup");
+    CHECK(jyb_should_start_in_background(NULL, SW_SHOWNOACTIVATE, true) == true,
+          "SW_SHOWNOACTIVATE requests tray-only startup");
+    CHECK(jyb_should_start_in_background(NULL, SW_SHOW, false) == true,
+          "non-interactive desktop requests tray-only startup");
+
+    reset_test();
+    CHECK(wWinMain(NULL, NULL, NULL, SW_HIDE) == 0, "background startup exits 0");
+    CHECK(g_last_single_background == true, "hidden startup passes background flag to single instance");
+    CHECK(g_show_events == 0, "hidden startup shows no own window and does not steal foreground");
+    CHECK(g_config_calls == 1 && g_clean_calls == 1 && g_seq_clean > g_seq_config,
+          "hidden startup still runs normal init/config/cleanup");
+
+    reset_test();
+    CHECK(wWinMain(NULL, NULL, (LPWSTR)L"--background", SW_SHOW) == 0, "--background startup exits 0");
+    CHECK(g_last_single_background == true, "--background flag reaches single-instance handling");
+    CHECK(g_show_events == 0, "--background startup never calls ShowWindow to show own windows");
+    CHECK(g_config_calls == 1 && g_clean_calls == 1, "--background startup keeps normal functionality initialized");
+
+    // 非交互桌面没有可用通知区域：后台启动不能因为托盘创建失败而退出。
+    reset_test();
+    g_tray_ok = false;
+    CHECK(wWinMain(NULL, NULL, NULL, SW_HIDE) == 0, "background startup survives unavailable tray area");
+    CHECK(g_show_events == 0, "tray-unavailable background startup still shows no own window");
+    CHECK(g_config_calls == 1 && g_clean_calls == 1 && g_seq_clean > g_seq_config,
+          "tray-unavailable background startup continues init and cleanup normally");
 
     printf("test_main: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

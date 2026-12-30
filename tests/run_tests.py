@@ -262,18 +262,47 @@ def _which_in_env(name, env):
     return found or name
 
 
+def kill_process_tree(proc):
+    """Best-effort termination of a child process and its descendants.
+
+    subprocess.run(timeout=...) only terminates the direct child; compilers and
+    test harnesses may spawn helpers (e.g. link.exe) that would otherwise be
+    orphaned.  taskkill /T removes the whole tree on Windows.
+    """
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True, timeout=10)
+    except Exception:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def run_tool(args, cwd=None, env=None, enc="gbk", timeout=180):
     if env is not None and args:
         args = [_which_in_env(args[0], env)] + list(args[1:])
+    proc = None
     try:
-        p = subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+        proc = subprocess.Popen(args, cwd=cwd, env=env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_b, err_b = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        kill_process_tree(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=5)
+        except Exception:
+            out_b, err_b = b"", b""
+        raise ToolError(f"tool timeout after {timeout}s: {args[0]}")
     except (FileNotFoundError, PermissionError, OSError) as e:
         winerr = getattr(e, "winerror", None)
         raise ToolError(f"cannot start {args[0]}: {e.__class__.__name__} winerror={winerr} "
                         f"errno={getattr(e, 'errno', None)}")
-    out = p.stdout.decode(enc, errors="replace")
-    err = p.stderr.decode(enc, errors="replace")
-    return p.returncode, out, err
+    out = out_b.decode(enc, errors="replace")
+    err = err_b.decode(enc, errors="replace")
+    return proc.returncode, out, err
 
 
 def find_tool(name, env=None):
@@ -367,18 +396,27 @@ def build_test(name, arch, outdir, pre):
 
 
 def safe_rmtree(path):
-    """Remove only a directory tree created beneath the OS temp directory."""
+    """Remove only a directory tree created beneath the OS temp directory.
+
+    Returns True when the path is absent afterwards (or was already absent),
+    False when the ownership check refuses it or files could not be removed.
+    """
     try:
         path = os.path.abspath(path)
         temp_root = os.path.abspath(tempfile.gettempdir())
         if os.path.commonpath([path, temp_root]) != temp_root or path == temp_root:
-            return
+            return False
+        if not os.path.lexists(path):
+            return True
         if os.path.islink(path):
             try:
                 os.rmdir(path)
             except OSError:
-                os.unlink(path)
-            return
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            return not os.path.lexists(path)
         for root, dirs, files in os.walk(path, topdown=False):
             for name in files:
                 p = os.path.join(root, name)
@@ -404,9 +442,13 @@ def safe_rmtree(path):
                         os.rmdir(p)
                 except OSError:
                     pass
-        os.rmdir(path)
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        return not os.path.lexists(path)
     except Exception:
-        pass
+        return False
 
 
 def classify_result(name, rc, text):
@@ -481,23 +523,29 @@ def main():
             status = "FAILED"
             checks = failed = None
             detail = ""
+            proc = None
             try:
-                r = subprocess.run([exe], cwd=progdir, env=run_env, capture_output=True,
-                                   text=True, encoding="utf-8", errors="replace",
-                                   timeout=args.timeout)
-                if r.stdout:
-                    emit(r.stdout.rstrip("\n"))
-                if r.stderr:
-                    emit(r.stderr.rstrip("\n"))
-                status, checks, failed, detail = classify_result(name, r.returncode, r.stdout)
-            except subprocess.TimeoutExpired as e:
-                status = "FAILED"
-                detail = f"timeout={args.timeout}s"
-                out = e.stdout
-                if isinstance(out, bytes):
-                    out = out.decode("utf-8", errors="replace")
+                proc = subprocess.Popen([exe], cwd=progdir, env=run_env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                out_b, err_b = proc.communicate(timeout=args.timeout)
+                r_out = out_b.decode("utf-8", errors="replace")
+                r_err = err_b.decode("utf-8", errors="replace")
+                if r_out:
+                    emit(r_out.rstrip("\n"))
+                if r_err:
+                    emit(r_err.rstrip("\n"))
+                status, checks, failed, detail = classify_result(name, proc.returncode, r_out)
+            except subprocess.TimeoutExpired:
+                kill_process_tree(proc)
+                try:
+                    out_b, _ = proc.communicate(timeout=5)
+                except Exception:
+                    out_b = b""
+                out = out_b.decode("utf-8", errors="replace") if isinstance(out_b, bytes) else ""
                 if out:
                     emit(out.rstrip("\n"))
+                status = "FAILED"
+                detail = f"timeout={args.timeout}s"
                 emit(f"TIMEOUT {name} ({args.arch}) after {args.timeout}s")
             except (PermissionError, OSError) as e:
                 status = "BLOCKED"
@@ -523,7 +571,8 @@ def main():
         except OSError:
             pass
         if not args.keep:
-            safe_rmtree(outdir)
+            if not safe_rmtree(outdir):
+                emit(f"WARN: temp dir not fully removed (locked file or ownership check): {outdir}")
         else:
             emit(f"kept: {outdir}")
     _print_summary(emit, args.arch, pre["toolset"], pre["msvc"], results)

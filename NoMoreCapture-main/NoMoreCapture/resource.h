@@ -72,6 +72,8 @@
 #define IDC_CHECK_UPDATE                1045
 #define IDC_VERSION_TEXT                1046
 #define IDC_DIAG_UPLOAD_NOW             1047
+/* 1.2.4：面板第二行（名单汇总或下一步），与 IDC_SCOPE_HINT 的“当前窗口结果”分开 */
+#define IDC_SUMMARY_HINT                1048
 #define ID_SHOW_MAIN_WINDOW             40021
 #define ID_LILITHTRAY_40022             40022
 #define ID_LILITHTRAY_40023             40023

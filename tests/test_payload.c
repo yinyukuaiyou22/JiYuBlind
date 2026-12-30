@@ -25,6 +25,43 @@ static bool wait_affinity(HWND hwnd, DWORD want, DWORD timeout_ms) {
     }
 }
 
+/* 逐像素分层窗口（UpdateLayeredWindow 型）：SetWindowDisplayAffinity 在部分系统上
+   对它返回错误 8，payload 里有摘样式兜底；在已支持的 Windows 11 上应直接成功。 */
+static HWND create_layered_window(int x) {
+    HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST, L"STATIC", L"Fake Layered",
+                             WS_POPUP | WS_VISIBLE, x, 50, 200, 120, NULL, NULL,
+                             GetModuleHandleW(NULL), NULL);
+    if (h == NULL) return NULL;
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = 200;
+    bi.bmiHeader.biHeight = -120;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = NULL;
+    HBITMAP bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (bmp != NULL) {
+        SelectObject(mem, bmp);
+        if (bits != NULL) {
+            unsigned* px = (unsigned*)bits;
+            for (int i = 0; i < 200 * 120; i++) px[i] = 0x80FF0000u;
+        }
+        POINT src = { 0, 0 };
+        SIZE sz = { 200, 120 };
+        POINT dst = { x, 50 };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(h, screen, &dst, &sz, mem, &src, 0, &bf, ULW_ALPHA);
+        DeleteObject(bmp);
+    }
+    DeleteDC(mem);
+    ReleaseDC(NULL, screen);
+    return h;
+}
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     SetConsoleOutputCP(CP_UTF8);
@@ -69,9 +106,15 @@ int main(void) {
     CHECK(affinity_of(a) == WDA_EXCLUDEFROMCAPTURE && affinity_of(b) == WDA_EXCLUDEFROMCAPTURE,
           "guard keeps both A and B protected");
 
-    // External reset on one target is repaired without touching the other.
+    // External reset on one target is repaired quickly without touching the other.
     CHECK(SetWindowDisplayAffinity(a, WDA_NONE) != 0, "reset A affinity for guard test");
-    CHECK(wait_affinity(a, WDA_EXCLUDEFROMCAPTURE, 2500), "guard re-applies affinity to A");
+    {
+        DWORD t0 = GetTickCount();
+        bool repaired = wait_affinity(a, WDA_EXCLUDEFROMCAPTURE, 2500);
+        DWORD elapsed = GetTickCount() - t0;
+        CHECK(repaired, "guard re-applies affinity to A");
+        CHECK(elapsed <= 800, "tamper repair completes within tightened sweep window");
+    }
     CHECK(affinity_of(b) == WDA_EXCLUDEFROMCAPTURE, "guard keeps B protected after A repair");
     CHECK(affinity_of(c) == WDA_NONE, "guard still leaves C alone");
 
@@ -111,6 +154,25 @@ int main(void) {
     args.hwnd = (ULONGLONG)(ULONG_PTR)b;
     CHECK(JybMaintain(&args) == 1, "release B");
     CHECK(affinity_of(a) == WDA_NONE && affinity_of(b) == WDA_NONE, "both windows restored");
+
+    // Layered (UpdateLayeredWindow) target: must either succeed directly or via
+    // the error-8 style fallback, and must stay protected while guard runs.
+    {
+        HWND l = create_layered_window(550);
+        CHECK(l != NULL, "layered test window created");
+        if (l != NULL) {
+            args.hwnd = (ULONGLONG)(ULONG_PTR)l;
+            args.affinity = WDA_EXCLUDEFROMCAPTURE;
+            CHECK(JybMaintain(&args) == 1, "protect layered window succeeds");
+            CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "layered window protected");
+            Sleep(200);
+            CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "guard keeps layered window protected");
+            args.affinity = WDA_NONE;
+            CHECK(JybMaintain(&args) == 1, "release layered window succeeds");
+            CHECK(affinity_of(l) == WDA_NONE, "layered window restored");
+            DestroyWindow(l);
+        }
+    }
 
     DestroyWindow(a);
     DestroyWindow(b);

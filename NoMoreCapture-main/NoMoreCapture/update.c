@@ -493,7 +493,7 @@ static bool file_matches_sha(const wchar_t* path, const char* want_sha, DWORD wa
 
 /* ---------------- 启动早期：pending 替换 ---------------- */
 
-bool update_apply_pending_early(void) {
+bool update_apply_pending_early(bool background_mode) {
     wchar_t pending[MAX_PATH] = { 0 };
     wchar_t file[MAX_PATH] = { 0 };
     wchar_t version[32] = { 0 };
@@ -536,8 +536,14 @@ bool update_apply_pending_early(void) {
     }
     n = GetModuleFileNameW(NULL, target, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return false;
-    StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\" --apply-update \"%s\" %lu",
-                     file, target, (unsigned long)GetCurrentProcessId());
+    if (background_mode) {
+        StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\" --apply-update \"%s\" %lu --background",
+                         file, target, (unsigned long)GetCurrentProcessId());
+    }
+    else {
+        StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\" --apply-update \"%s\" %lu",
+                         file, target, (unsigned long)GetCurrentProcessId());
+    }
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     ZeroMemory(&pi, sizeof(pi));
@@ -551,11 +557,14 @@ bool update_apply_pending_early(void) {
     return true;
 }
 
-static bool launch_exe(const wchar_t* path, bool quoted_only) {
-    wchar_t cmd[MAX_PATH + 16];
+static bool launch_exe_ex(const wchar_t* path, bool quoted_only, bool background_mode) {
+    wchar_t cmd[MAX_PATH + 32];
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    if (quoted_only) StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\"", path);
+    if (quoted_only) {
+        if (background_mode) StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\" --background", path);
+        else StringCchPrintfW(cmd, sizeof(cmd) / sizeof(cmd[0]), L"\"%s\"", path);
+    }
     else StringCchCopyW(cmd, sizeof(cmd) / sizeof(cmd[0]), path);
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
@@ -566,7 +575,7 @@ static bool launch_exe(const wchar_t* path, bool quoted_only) {
     return true;
 }
 
-static int update_helper_apply(const wchar_t* target, DWORD parent_pid) {
+static int update_helper_apply(const wchar_t* target, DWORD parent_pid, bool background_mode) {
     wchar_t self[MAX_PATH] = { 0 };
     wchar_t backup[MAX_PATH + 8] = { 0 };
     wchar_t tmp[MAX_PATH + 8] = { 0 };
@@ -601,32 +610,32 @@ static int update_helper_apply(const wchar_t* target, DWORD parent_pid) {
     DeleteFileW(backup);
     if (!MoveFileExW(target, backup, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         write_failed_marker(version, "backup old exe failed");
-        launch_exe(target, true);
+        launch_exe_ex(target, true, background_mode);
         return 1;
     }
     DeleteFileW(tmp);
     if (!CopyFileW(self, tmp, FALSE)) {
         MoveFileExW(backup, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
         write_failed_marker(version, "copy new exe failed");
-        launch_exe(target, true);
+        launch_exe_ex(target, true, background_mode);
         return 1;
     }
     if (!MoveFileExW(tmp, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         DeleteFileW(tmp);
         MoveFileExW(backup, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
         write_failed_marker(version, "replace exe failed");
-        launch_exe(target, true);
+        launch_exe_ex(target, true, background_mode);
         return 1;
     }
     replaced = true;
-    if (!replaced || !launch_exe(target, true)) {
+    if (!replaced || !launch_exe_ex(target, true, background_mode)) {
         /* 新 exe 起不来：恢复旧版再启动 */
         DeleteFileW(target);
         if (!MoveFileExW(backup, target, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             CopyFileW(backup, target, FALSE);
         }
         write_failed_marker(version, "launch new exe failed");
-        launch_exe(target, true);
+        launch_exe_ex(target, true, background_mode);
         return 1;
     }
     /* 启动成功：写 applied 标记，旧 host 会在下次启动时记录/提示并清理 .bak */
@@ -647,7 +656,8 @@ int update_try_command_line(void) {
     if (argv != NULL) {
         if (argc >= 4 && _wcsicmp(argv[1], L"--apply-update") == 0) {
             DWORD pid = (DWORD)wcstoul(argv[3], NULL, 10);
-            rc = update_helper_apply(argv[2], pid);
+            bool background_mode = (argc >= 5 && _wcsicmp(argv[4], L"--background") == 0);
+            rc = update_helper_apply(argv[2], pid, background_mode);
         }
         LocalFree(argv);
     }

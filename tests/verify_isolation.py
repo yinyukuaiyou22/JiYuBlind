@@ -76,29 +76,39 @@ def run_exe(exe, cwd, temp_dir, timeout=None):
     env["TEMP"] = temp_dir
     env["TMP"] = temp_dir
     env["TMPDIR"] = temp_dir
+    # Always give the child a private LOCALAPPDATA.  In the failure scenario
+    # temp_dir is a regular file (so TEMP creation fails); use a sibling
+    # directory instead of inheriting the real user LOCALAPPDATA.
     if os.path.isdir(temp_dir):
         local = os.path.join(temp_dir, "localappdata")
-        os.makedirs(local, exist_ok=True)
-        env["LOCALAPPDATA"] = local
+    else:
+        local = temp_dir + "_localappdata"
+    os.makedirs(local, exist_ok=True)
+    env["LOCALAPPDATA"] = local
     t0 = time.monotonic()
+    proc = None
     try:
-        p = subprocess.run([exe], cwd=cwd, env=env, capture_output=True,
-                           text=True, encoding="utf-8", errors="replace",
-                           timeout=timeout)
+        proc = subprocess.Popen([exe], cwd=cwd, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        out_b, err_b = proc.communicate(timeout=timeout)
         return {
-            "returncode": p.returncode,
+            "returncode": proc.returncode,
             "timed_out": False,
-            "stdout": p.stdout[-2000:],
-            "stderr": p.stderr[-2000:],
+            "stdout": out_b.decode("utf-8", errors="replace")[-2000:],
+            "stderr": err_b.decode("utf-8", errors="replace")[-2000:],
             "elapsed": round(time.monotonic() - t0, 2),
         }
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+    except subprocess.TimeoutExpired:
+        run_tests.kill_process_tree(proc)
+        try:
+            out_b, err_b = proc.communicate(timeout=5)
+        except Exception:
+            out_b, err_b = b"", b""
         return {
             "returncode": None,
             "timed_out": True,
-            "stdout": out[-2000:],
-            "stderr": "",
+            "stdout": out_b.decode("utf-8", errors="replace")[-2000:],
+            "stderr": err_b.decode("utf-8", errors="replace")[-2000:],
             "elapsed": round(time.monotonic() - t0, 2),
         }
 
@@ -220,18 +230,35 @@ def main():
             os.makedirs(env64["LOCALAPPDATA"], exist_ok=True)
             os.makedirs(env86["LOCALAPPDATA"], exist_ok=True)
             p64 = subprocess.Popen([c64], cwd=caller, env=env64, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
+                                    stderr=subprocess.PIPE)
             p86 = subprocess.Popen([c86], cwd=caller, env=env86, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE)
-            o64, e64 = p64.communicate(timeout=120)
-            o86, e86 = p86.communicate(timeout=120)
+            conc_timeout = False
+            o64 = e64 = o86 = e86 = b""
+            try:
+                o64, e64 = p64.communicate(timeout=120)
+                o86, e86 = p86.communicate(timeout=120)
+            except subprocess.TimeoutExpired:
+                conc_timeout = True
+                run_tests.kill_process_tree(p64)
+                run_tests.kill_process_tree(p86)
+                try:
+                    o64, e64 = p64.communicate(timeout=5)
+                except Exception:
+                    o64, e64 = b"", b""
+                try:
+                    o86, e86 = p86.communicate(timeout=5)
+                except Exception:
+                    o86, e86 = b"", b""
             after_ok = check_sentinels()
-            ok = after_ok and p64.returncode == 0 and p86.returncode == 0
+            ok = (after_ok and not conc_timeout
+                  and p64.returncode == 0 and p86.returncode == 0)
             report["scenarios"].append({
                 "name": "concurrent_config_x64_x86",
                 "ok": bool(ok),
                 "sentinels_unchanged": bool(after_ok),
                 "detail": {
+                    "timed_out": conc_timeout,
                     "returncode_x64": p64.returncode,
                     "returncode_x86": p86.returncode,
                     "stdout_x64": o64.decode("utf-8", errors="replace")[-1000:],
@@ -239,7 +266,8 @@ def main():
                 },
             })
             log(f"{'PASS' if ok else 'FAIL'} scenario=concurrent_config_x64_x86 "
-                f"rc64={p64.returncode} rc86={p86.returncode} sentinels_unchanged={after_ok}")
+                f"timeout={conc_timeout} rc64={p64.returncode} rc86={p86.returncode} "
+                f"sentinels_unchanged={after_ok}")
             all_ok = all_ok and ok
 
         # 5) Direct standalone launch (no runner): invoke each exe directly with

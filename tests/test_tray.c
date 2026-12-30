@@ -5,10 +5,13 @@
 #include "lilith_is_all_you_need.h"
 BOOL WINAPI test_TrackPopupMenu(HMENU hmenu, UINT flags, int x, int y, int reserved,
                                 HWND owner, LPRECT rect);
+BOOL WINAPI test_Shell_NotifyIconW(DWORD cmd, PNOTIFYICONDATAW data);
 #define TrackPopupMenu test_TrackPopupMenu
 #include "main_window_proc.c"
 #undef TrackPopupMenu
+#define Shell_NotifyIconW test_Shell_NotifyIconW
 #include "notify.c"
+#undef Shell_NotifyIconW
 #include "guard.h"
 #include "notify.h"
 #include "safety.h"
@@ -38,6 +41,30 @@ BOOL WINAPI test_TrackPopupMenu(HMENU hmenu, UINT flags, int x, int y, int reser
 
 static int g_failed = 0;
 static int g_checks = 0;
+static int g_tray_popup_count = 0;
+static wchar_t g_tray_popup_text[320];
+static int g_tray_tip_count = 0;
+static wchar_t g_tray_tip[160];
+static int g_tray_info_requests = 0;
+static int g_tray_info_displayed = 0;
+static bool g_shell_suppress_info = false;
+BOOL WINAPI test_Shell_NotifyIconW(DWORD cmd, PNOTIFYICONDATAW data) {
+    (void)cmd;
+    if (data != NULL) {
+        if (data->uFlags & NIF_TIP) {
+            g_tray_tip_count++;
+            StringCchCopyW(g_tray_tip, ARRAYSIZE(g_tray_tip), data->szTip);
+        }
+        if (data->uFlags & NIF_INFO) {
+            g_tray_info_requests++;
+            g_tray_popup_count++;
+            StringCchCopyW(g_tray_popup_text, ARRAYSIZE(g_tray_popup_text), data->szInfo);
+            if (g_shell_suppress_info) return FALSE; /* 模拟系统通知被关闭 */
+            g_tray_info_displayed++;
+        }
+    }
+    return TRUE;
+}
 #define CHECK(cond, msg) do { \
     g_checks++; \
     if (!(cond)) { g_failed++; printf("FAIL line %d: %s\n", __LINE__, msg); } \
@@ -58,6 +85,8 @@ static int g_guard_disarm_calls = 0;
 static bool g_guard_armed = false;
 static HWND g_guard_target = NULL;
 static struct guard_status_snapshot g_guard_status;
+static struct guard_scope_snapshot g_scope_snapshot;
+static int g_display_mode = GUARD_DISPLAY_NORMAL;
 static bool g_confirm_exit_result = true;
 
 static UINT g_show_panel_msg = 0;
@@ -93,6 +122,7 @@ bool guard_disarm_window(struct context* ctx, HWND hwnd) {
     g_guard_disarm_calls++;
     g_guard_armed = false;
     g_guard_target = NULL;
+    ZeroMemory(&g_scope_snapshot, sizeof(g_scope_snapshot));
     return true;
 }
 bool guard_disarm_all(struct context* ctx) {
@@ -100,6 +130,7 @@ bool guard_disarm_all(struct context* ctx) {
     g_guard_disarm_calls++;
     g_guard_armed = false;
     g_guard_target = NULL;
+    ZeroMemory(&g_scope_snapshot, sizeof(g_scope_snapshot));
     return true;
 }
 void guard_kick(struct context* ctx) { (void)ctx; g_guard_kick_calls++; }
@@ -112,6 +143,27 @@ void guard_get_target_status(struct context* ctx, HWND hwnd, struct guard_status
     if (!out) return;
     if (g_guard_armed && hwnd != NULL && hwnd == g_guard_target) *out = g_guard_status;
     else ZeroMemory(out, sizeof(*out));
+}
+void guard_get_scope_status(struct context* ctx, struct guard_scope_snapshot* out) {
+    (void)ctx;
+    if (out) *out = g_scope_snapshot;
+}
+void guard_scope_clear(struct context* ctx) {
+    (void)ctx;
+    ZeroMemory(&g_scope_snapshot, sizeof(g_scope_snapshot));
+}
+int guard_window_display_mode(HWND hwnd) { (void)hwnd; return g_display_mode; }
+void guard_scope_format_text(int kind, int ok_count, wchar_t* out, size_t cap) {
+    if (out == NULL || cap == 0) return;
+    if (kind == GUARD_SCOPE_UNJOINED_FULLSCREEN)
+        StringCchCopyW(out, cap, L"全屏窗口尚未加入。请刷新列表，选择该窗口并点击应用。");
+    else if (kind == GUARD_SCOPE_ORIGINAL_CLOSED && ok_count > 0)
+        StringCchPrintfW(out, cap, L"原窗口已关闭。请核对全屏窗口。其余已应用 %d 个窗口仍受保护。", ok_count);
+    else if (kind == GUARD_SCOPE_ORIGINAL_CLOSED)
+        StringCchCopyW(out, cap, L"原窗口已关闭。请核对全屏窗口。");
+    else if (kind == GUARD_SCOPE_UNCERTAIN)
+        StringCchCopyW(out, cap, L"全屏待确认。请核对当前窗口。");
+    else out[0] = L'\0';
 }
 
 // ---- helpers -------------------------------------------------------------
@@ -205,6 +257,13 @@ int main(int argc, char** argv) {
     SendMessageW(main_wnd, safety_show_panel_message(), 0, 0);
     CHECK(IsWindowVisible(panel) != FALSE, "duplicate instance shows panel");
     pump_all(); // free any posted balloon allocation
+    ShowWindow(panel, SW_HIDE);
+
+    // Background/non-interactive duplicate instance stays silent: no panel, no foreground.
+    SendMessageW(main_wnd, safety_show_panel_message(), 0, SAFETY_SHOW_PANEL_SILENT);
+    CHECK(IsWindowVisible(panel) == FALSE, "silent duplicate instance keeps panel hidden");
+    pump_all();
+    ShowWindow(panel, SW_SHOW); /* restore visible state for the following status-refresh check */
 
     // Hide/show main floating window commands.
     SendMessageW(main_wnd, WM_COMMAND, MAKEWPARAM(ID_HIDE, 0), 0);
@@ -235,11 +294,82 @@ int main(int argc, char** argv) {
     ZeroMemory(&g_guard_status, sizeof(g_guard_status));
     g_guard_status.active = 1;
     g_guard_status.ok = 1;
+    struct notify_view view;
+    g_scope_snapshot.kind = GUARD_SCOPE_UNJOINED_FULLSCREEN;
+    g_scope_snapshot.candidate_hwnd = (HWND)(uintptr_t)0x5678;
+    g_scope_snapshot.source_hwnd = g_guard_target;
+    g_scope_snapshot.event_id = 7;
+    notify_refresh_status(&ctx);
+    notify_get_view(&ctx, NULL, &view);
+    CHECK(view.scope_kind == GUARD_SCOPE_UNJOINED_FULLSCREEN &&
+          view.scope_candidate == (HWND)(uintptr_t)0x5678 && view.scope_event_id == 7,
+          "tray/panel shared view carries active fullscreen scope state");
+    g_scope_snapshot.kind = GUARD_SCOPE_UNCERTAIN;
+    notify_refresh_status(&ctx);
+    notify_get_view(&ctx, NULL, &view);
+    CHECK(view.scope_kind == GUARD_SCOPE_UNCERTAIN, "uncertain scope propagated to shared view");
+    // Event recurrence within 60s: generic duplicate is deduped, forced new event still pops once.
+    {
+        const wchar_t* scope_msg = L"全屏窗口尚未加入。请刷新列表，选择该窗口并点击应用。";
+        int before = g_tray_popup_count;
+        notify_balloon_async(&ctx, L"JiYuBlind - 全屏范围提醒", scope_msg, NIIF_WARNING);
+        pump_all();
+        CHECK(g_tray_popup_count == before + 1 && wcsstr(g_tray_popup_text, L"全屏窗口尚未加入") != NULL,
+              "tray pops one balloon for first scope event");
+        notify_balloon_async(&ctx, L"JiYuBlind - 全屏范围提醒", scope_msg, NIIF_WARNING);
+        pump_all();
+        CHECK(g_tray_popup_count == before + 1,
+              "tray generic same-text duplicate within 60s stays suppressed");
+        notify_balloon_async_force(&ctx, L"JiYuBlind - 全屏范围提醒", scope_msg, NIIF_WARNING);
+        pump_all();
+        CHECK(g_tray_popup_count == before + 2 && wcsstr(g_tray_popup_text, L"全屏窗口尚未加入") != NULL,
+              "tray forced recurrence within 60s pops once and is not swallowed");
+    }
+    // ---- U3: tray tooltip count summary for mixed success/failure/pending ----
+    g_scope_snapshot.kind = GUARD_SCOPE_NONE;
+    g_guard_status.active = 2; g_guard_status.ok = 1;
+    g_guard_status.fail = 1; g_guard_status.pending = 0;
+    notify_refresh_status(&ctx);
+    CHECK(wcsstr(g_tray_tip, L"已应用 1，失败 1") != NULL,
+          "U3 tray tooltip shows applied/failed counts");
+    g_guard_status.active = 3; g_guard_status.pending = 1;
+    notify_refresh_status(&ctx);
+    CHECK(wcsstr(g_tray_tip, L"已应用 1，处理中 1，失败 1") != NULL,
+          "U3 tray tooltip shows applied/pending/failed counts");
+    g_guard_status.active = 2; g_guard_status.ok = 0;
+    g_guard_status.fail = 2; g_guard_status.pending = 0;
+    notify_refresh_status(&ctx);
+    CHECK(wcscmp(g_tray_tip, L"JiYuBlind - 失败 2，请重试") == 0,
+          "U3 tray tooltip all-failed global wording");
+    g_guard_status.active = 1; g_guard_status.ok = 1; g_guard_status.fail = 0;
+    g_guard_status.pending = 0;
+
+    // ---- U6: system notifications suppressed: request counted, view remains queryable ----
+    g_scope_snapshot.kind = GUARD_SCOPE_UNJOINED_FULLSCREEN;
+    g_scope_snapshot.event_id = 9;
+    notify_refresh_status(&ctx);
+    g_shell_suppress_info = true;
+    int req_before_suppress = g_tray_info_requests;
+    int disp_before_suppress = g_tray_info_displayed;
+    notify_balloon_async_force(&ctx, L"JiYuBlind", L"U6 suppressed request", NIIF_WARNING);
+    pump_all();
+    CHECK(g_tray_info_requests == req_before_suppress + 1 &&
+          g_tray_info_displayed == disp_before_suppress,
+          "U6 suppressed system balloon is requested but not displayed");
+    notify_get_view(&ctx, NULL, &view);
+    CHECK(view.scope_kind == GUARD_SCOPE_UNJOINED_FULLSCREEN,
+          "U6 shared view keeps scope state while system notifications are suppressed");
+    g_shell_suppress_info = false;
+    g_scope_snapshot.kind = GUARD_SCOPE_NONE;
+
+    int balloons_before_stop = g_tray_popup_count;
     SendMessageW(main_wnd, WM_COMMAND, MAKEWPARAM(40032, 0), 0);
     CHECK(g_guard_disarm_calls == 1 && g_guard_armed == false, "stop-protection command disarms guard");
-    struct notify_view view;
     notify_get_view(&ctx, NULL, &view);
-    CHECK(view.state == NOTIFY_VIEW_STOPPED, "ID_STOP_PROTECT confirms stopped state via message dispatch");
+    CHECK(view.state == NOTIFY_VIEW_STOPPED && view.scope_kind == GUARD_SCOPE_NONE,
+          "ID_STOP_PROTECT confirms stopped state and clears scope reminder via message dispatch");
+    CHECK(wcsstr(g_tray_tip, L"JiYuBlind - 已停止") != NULL,
+          "U1/U7 tray tooltip shows stopped after active stop");
     // A late stale success snapshot must not revive the old protected state.
     g_guard_status.active = 1;
     g_guard_status.ok = 1;
@@ -247,6 +377,8 @@ int main(int argc, char** argv) {
     pump_all();
     notify_get_view(&ctx, NULL, &view);
     CHECK(view.state == NOTIFY_VIEW_STOPPED, "late stale status after tray stop stays stopped");
+    CHECK(g_tray_popup_count == balloons_before_stop,
+          "U1/U7 stop and stale refresh produce zero new balloons");
     // Repeated stop command must not execute stop again.
     SendMessageW(main_wnd, WM_COMMAND, MAKEWPARAM(40032, 0), 0);
     CHECK(g_guard_disarm_calls == 1, "repeated ID_STOP_PROTECT executes stop only once");

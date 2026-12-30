@@ -5,10 +5,33 @@
 #include "safety.h"
 
 #define PANEL_MAX_LIST_WINDOWS 512
-#define PANEL_STALE_HINT L"所选窗口已关闭；已清除选择，请刷新列表。"
+#define PANEL_STALE_HINT L"所选窗口已关闭，请刷新列表"
 #define PANEL_ARM_FAIL_HINT L"无法保护所选窗口；请刷新列表后重试。"
-#define PANEL_HINT_SELECT L"选择一个窗口，点击“应用”加入保护；可继续添加其他窗口并行保护。"
-#define PANEL_HINT_SELECTED L"点击“应用”保护此窗口；可继续选择其他窗口并行保护。"
+/* 1.2.4：面板固定两行。第一行只说“当前选中窗口的结果”，第二行只说“名单汇总或下一步”，
+   详情（窗口模式、失败原因、公告、更新、诊断）留在下方详情区，由 notify.c 单独写入。 */
+#define PANEL_LINE_NO_SELECTION L"尚未选择窗口"
+#define PANEL_LINE_NO_WINDOW L"暂无可选窗口"
+#define PANEL_LINE_NOT_APPLIED L"此窗口尚未应用"
+#define PANEL_LINE_APPLYING L"正在应用，请稍候"
+#define PANEL_LINE_APPLIED L"此窗口已应用"
+#define PANEL_LINE_FAILED L"此窗口应用失败，请重试"
+#define PANEL_LINE_STOPPING L"正在停止，请稍候"
+#define PANEL_LINE_STOPPED L"已停止"
+#define PANEL_LINE_STOP_FAILED L"停止失败，请重试停止"
+#define PANEL_LINE_SCOPE_UNCERTAIN L"当前窗口状态待确认"
+#define PANEL_LINE_SCOPE_UNJOINED L"全屏窗口尚未加入保护"
+#define PANEL_LINE_SCOPE_CLOSED L"原窗口已关闭，请核对全屏"
+#define PANEL_LINE_SCOPE_NO_WINDOWS L"已无保护窗口"
+#define PANEL_NEXT_SELECT L"选择窗口后点击应用"
+#define PANEL_NEXT_APPLY L"点击“应用”保护此窗口"
+#define PANEL_NEXT_RETRY L"点击“应用”重试"
+#define PANEL_NEXT_RETRY_STOP L"点击“取消保护”重试停止"
+#define PANEL_NEXT_RETRY_STOP_TRAY L"请在托盘菜单选择“停止保护”重试"
+#define PANEL_NEXT_WAIT L"请稍候"
+#define PANEL_NEXT_REFRESH L"打开窗口后，请刷新列表"
+#define PANEL_GUIDE_UNCERTAIN L"请刷新列表并核对"
+#define PANEL_GUIDE_UNJOINED L"请刷新列表并手动加入"
+#define PANEL_GUIDE_CLOSED L"请刷新列表并核对全屏窗口"
 
 struct panel_window_item {
     HWND hwnd;
@@ -174,6 +197,65 @@ static void ensure_valid_panel_focus(HWND dlg) {
     }
 }
 
+/* 范围异常只在面板第一行给一次主展示位置，详情区不再重复（notify.c 侧同步收敛）。 */
+static void panel_scope_texts(int kind, const wchar_t** line, const wchar_t** guide) {
+    *line = NULL;
+    *guide = NULL;
+    switch (kind) {
+    case GUARD_SCOPE_UNJOINED_FULLSCREEN:
+        *line = PANEL_LINE_SCOPE_UNJOINED;
+        *guide = PANEL_GUIDE_UNJOINED;
+        break;
+    case GUARD_SCOPE_ORIGINAL_CLOSED:
+        *line = PANEL_LINE_SCOPE_CLOSED;
+        *guide = PANEL_GUIDE_CLOSED;
+        break;
+    case GUARD_SCOPE_UNCERTAIN:
+        *line = PANEL_LINE_SCOPE_UNCERTAIN;
+        *guide = PANEL_GUIDE_UNCERTAIN;
+        break;
+    case GUARD_SCOPE_NO_WINDOWS:
+        /* 最后一个名单窗口意外消失：明确说明已无保护窗口，下一步就是重新选择并应用。 */
+        *line = PANEL_LINE_SCOPE_NO_WINDOWS;
+        *guide = PANEL_NEXT_SELECT;
+        break;
+    default:
+        break;
+    }
+}
+
+/* 只统计工具确认成功的窗口；处理中与失败单独说明，不混入成功数。 */
+static void panel_compact_counts(const struct guard_status_snapshot* st, wchar_t* out, size_t cap) {
+    wchar_t parts[3][32];
+    int n = 0;
+    out[0] = L'\0';
+    if (st == NULL || cap == 0) return;
+    if (st->ok > 0) StringCchPrintfW(parts[n++], ARRAYSIZE(parts[0]), L"已应用 %d 个", st->ok);
+    if (st->pending > 0) StringCchPrintfW(parts[n++], ARRAYSIZE(parts[0]), L"处理中 %d 个", st->pending);
+    if (st->fail > 0) StringCchPrintfW(parts[n++], ARRAYSIZE(parts[0]), L"失败 %d 个", st->fail);
+    for (int i = 0; i < n; i++) {
+        if (i > 0) StringCchCatW(out, cap, L"，");
+        StringCchCatW(out, cap, parts[i]);
+    }
+}
+
+static void panel_summary_text(const struct guard_status_snapshot* st, wchar_t* out, size_t cap) {
+    wchar_t counts[96];
+    int total;
+    if (out == NULL || cap == 0) return;
+    out[0] = L'\0';
+    if (st == NULL) return;
+    total = st->ok + st->pending + st->fail;
+    if (total <= 0) return;
+    if (st->ok == total) {
+        StringCchPrintfW(out, cap, L"共 %d 个窗口，已应用 %d 个", total, st->ok);
+        return;
+    }
+    panel_compact_counts(st, counts, ARRAYSIZE(counts));
+    if (st->ok > 0) StringCchCopyW(out, cap, counts);
+    else StringCchPrintfW(out, cap, L"共 %d 个窗口，%ls", total, counts);
+}
+
 static void update_apply_state(HWND dlg, struct context* ctx) {
     HWND list = GetDlgItem(dlg, IDC_WINDOWS);
     HWND apply = GetDlgItem(dlg, IDC_APPLY_CHANGE);
@@ -188,90 +270,107 @@ static void update_apply_state(HWND dlg, struct context* ctx) {
         g_stale_selection_hint = true;
     }
     if (ctx != NULL) notify_set_selection(ctx, selected);
-    int protected_count = ctx != NULL ? guard_target_count(ctx) : 0;
 
-    if (count <= 0) {
-        if (protected_count > 0) {
-            wchar_t hint[256];
-            StringCchPrintfW(hint, ARRAYSIZE(hint),
-                L"当前正在保护 %d 个窗口；暂无可选窗口。打开窗口后，请刷新列表。",
-                protected_count);
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
-        }
-        else {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"暂无可选窗口。打开窗口后，请刷新列表。");
-        }
-        EnableWindow(apply, FALSE);
-        SetWindowTextW(apply, L"应用");
-        InvalidateRect(apply, NULL, TRUE);
-        if (stale) ensure_valid_panel_focus(dlg);
-        return;
-    }
-    if (selected == NULL) {
-        wchar_t hint[256];
-        if (stale || g_stale_selection_hint) {
-            StringCchCopyW(hint, ARRAYSIZE(hint), PANEL_STALE_HINT);
-        }
-        else if (protected_count > 0) {
-            StringCchPrintfW(hint, ARRAYSIZE(hint),
-                L"当前正在保护 %d 个窗口。选择一个窗口后点击“应用”可继续加入。",
-                protected_count);
-        }
-        else {
-            StringCchCopyW(hint, ARRAYSIZE(hint), PANEL_HINT_SELECT);
-        }
-        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
-        EnableWindow(apply, FALSE);
-        SetWindowTextW(apply, L"应用");
-        InvalidateRect(apply, NULL, TRUE);
-        if (stale) ensure_valid_panel_focus(dlg);
-        return;
-    }
-    g_stale_selection_hint = false;
-    EnableWindow(apply, TRUE);
+    struct guard_status_snapshot st;
+    ZeroMemory(&st, sizeof(st));
+    if (ctx != NULL) guard_get_status(ctx, &st);
+    struct guard_scope_snapshot scope;
+    ZeroMemory(&scope, sizeof(scope));
+    if (ctx != NULL) guard_get_scope_status(ctx, &scope);
     struct notify_view view;
-    notify_get_view(ctx, selected, &view);
-    if (view.selected_is_effective || view.selected_is_pending) {
-        if (view.stop_failed) {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"停止失败，请重试；当前仍在保护此窗口。");
-        }
-        else if (view.stop_pending) {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在停止保护，请稍候…");
-        }
-        else if (view.selected_is_effective) {
-            if (protected_count > 1) {
-                wchar_t hint[256];
-                StringCchPrintfW(hint, ARRAYSIZE(hint),
-                    L"正在保护此窗口；再次点击可取消。当前共保护 %d 个窗口。",
-                    protected_count);
-                SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
-            }
-            else {
-                SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在保护此窗口；再次点击可取消。");
-            }
+    ZeroMemory(&view, sizeof(view));
+    if (ctx != NULL) notify_get_view(ctx, selected, &view);
+
+    const wchar_t* scope_line = NULL;
+    const wchar_t* scope_guide = NULL;
+    panel_scope_texts(scope.kind, &scope_line, &scope_guide);
+
+    wchar_t line1[128];
+    wchar_t line2[192];
+    wchar_t summary[128];
+    line1[0] = L'\0';
+    line2[0] = L'\0';
+    panel_summary_text(&st, summary, ARRAYSIZE(summary));
+
+    bool cancel = false;
+    if (scope_line != NULL) {
+        /* 范围异常优先占据第一行：此时保护范围不可信，先引导核对，名单汇总仍保留在第二行。 */
+        StringCchCopyW(line1, ARRAYSIZE(line1), scope_line);
+        if (summary[0] != L'\0') {
+            StringCchPrintfW(line2, ARRAYSIZE(line2), L"%ls · %ls", scope_guide, summary);
         }
         else {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, L"正在应用保护，请稍候；再次点击可取消。");
+            StringCchCopyW(line2, ARRAYSIZE(line2), scope_guide);
         }
-        SetWindowTextW(apply, L"取消保护");
     }
-    else if (view.selected_failed) {
-        SetDlgItemTextW(dlg, IDC_SCOPE_HINT, view.failure_detail);
-        SetWindowTextW(apply, L"应用");
+    else if (count <= 0) {
+        StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_NO_WINDOW);
+        if (summary[0] != L'\0') StringCchCopyW(line2, ARRAYSIZE(line2), summary);
+        else StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_NEXT_REFRESH);
+    }
+    else if (selected == NULL) {
+        StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_NO_SELECTION);
+        if (stale || g_stale_selection_hint) StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_STALE_HINT);
+        else if (summary[0] != L'\0') StringCchCopyW(line2, ARRAYSIZE(line2), summary);
+        else StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_NEXT_SELECT);
     }
     else {
-        if (protected_count > 0) {
-            wchar_t hint[256];
-            StringCchPrintfW(hint, ARRAYSIZE(hint),
-                L"点击“应用”保护此窗口；当前已保护 %d 个窗口。", protected_count);
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, hint);
+        g_stale_selection_hint = false;
+        /* 第一行只描述当前选中窗口的最近一次结果，不借用其他窗口的成功。 */
+        if (view.stop_failed) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_STOP_FAILED);
+            cancel = view.selected_is_effective || view.selected_is_pending;
+        }
+        else if (view.stop_pending) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_STOPPING);
+            cancel = true;
+        }
+        else if (view.selected_is_effective) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_APPLIED);
+            cancel = true;
+        }
+        else if (view.selected_is_pending) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_APPLYING);
+            cancel = true;
+        }
+        else if (view.selected_failed) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_FAILED);
+        }
+        else if (view.state == NOTIFY_VIEW_STOPPED) {
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_STOPPED);
         }
         else {
-            SetDlgItemTextW(dlg, IDC_SCOPE_HINT, PANEL_HINT_SELECTED);
+            StringCchCopyW(line1, ARRAYSIZE(line1), PANEL_LINE_NOT_APPLIED);
         }
-        SetWindowTextW(apply, L"应用");
+
+        if (summary[0] != L'\0') {
+            StringCchCopyW(line2, ARRAYSIZE(line2), summary);
+        }
+        else if (view.stop_failed) {
+            /* 当前选中行可执行停止/取消时指引面板按钮；否则全局停止失败只能走托盘
+               “停止保护”，不能让第二行指引一个文字为“应用”的按钮去重试停止。 */
+            StringCchCopyW(line2, ARRAYSIZE(line2),
+                           cancel ? PANEL_NEXT_RETRY_STOP : PANEL_NEXT_RETRY_STOP_TRAY);
+        }
+        else if (view.stop_pending || view.selected_is_pending) {
+            StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_NEXT_WAIT);
+        }
+        else if (view.selected_failed) {
+            StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_NEXT_RETRY);
+        }
+        else {
+            StringCchCopyW(line2, ARRAYSIZE(line2), PANEL_NEXT_APPLY);
+        }
     }
+
+    SetDlgItemTextW(dlg, IDC_SCOPE_HINT, line1);
+    SetDlgItemTextW(dlg, IDC_SUMMARY_HINT, line2);
+    bool apply_enabled = selected != NULL && count > 0;
+    EnableWindow(apply, apply_enabled);
+    /* 禁用（无选择/空列表）时按钮必须保持“应用”口径，避免出现不可点击的“取消保护”。 */
+    SetWindowTextW(apply, (cancel && apply_enabled) ? L"取消保护" : L"应用");
     InvalidateRect(apply, NULL, TRUE);
+    if (stale) ensure_valid_panel_focus(dlg);
 }
 
 static void refresh_list(HWND dlg, struct context* ctx) {
@@ -377,6 +476,8 @@ INT_PTR CALLBACK dlg_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         }
         EnableWindow(GetDlgItem(dlg, IDC_APPLY_CHANGE), FALSE);
         SetWindowTextW(GetDlgItem(dlg, IDC_APPLY_CHANGE), L"应用");
+        /* 暂停提示只在需要时出现，避免长期占用核心区域。 */
+        ShowWindow(GetDlgItem(dlg, IDC_MIGRATION), SW_HIDE);
         return TRUE;
     }
     case WM_SHOWWINDOW:
@@ -384,6 +485,7 @@ INT_PTR CALLBACK dlg_proc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
             refresh_list(dlg, ctx);
             if (ctx->show_pause_notice) {
                 SetDlgItemTextW(dlg, IDC_MIGRATION, L"旧规则已暂停，其他设置已保留。");
+                ShowWindow(GetDlgItem(dlg, IDC_MIGRATION), SW_SHOW);
                 WritePrivateProfileStringW(L"Guard", L"PauseNoticeSeen", L"1", ctx->preferences_path);
                 ctx->show_pause_notice = false;
             }

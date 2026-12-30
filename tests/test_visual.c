@@ -204,6 +204,28 @@ void guard_get_target_status(struct context* ctx, HWND hwnd, struct guard_status
     if (g_vis_armed && hwnd != NULL && hwnd == g_vis_target) *out = g_vis_status;
     else ZeroMemory(out, sizeof(*out));
 }
+static struct guard_scope_snapshot g_vis_scope;
+void guard_get_scope_status(struct context* ctx, struct guard_scope_snapshot* out) {
+    (void)ctx;
+    if (out) *out = g_vis_scope;
+}
+void guard_scope_clear(struct context* ctx) {
+    (void)ctx;
+    ZeroMemory(&g_vis_scope, sizeof(g_vis_scope));
+}
+int guard_window_display_mode(HWND hwnd) { (void)hwnd; return GUARD_DISPLAY_NORMAL; }
+void guard_scope_format_text(int kind, int ok_count, wchar_t* out, size_t cap) {
+    if (out == NULL || cap == 0) return;
+    if (kind == GUARD_SCOPE_UNJOINED_FULLSCREEN)
+        StringCchCopyW(out, cap, L"全屏窗口尚未加入。请刷新列表，选择该窗口并点击应用。");
+    else if (kind == GUARD_SCOPE_ORIGINAL_CLOSED && ok_count > 0)
+        StringCchPrintfW(out, cap, L"原窗口已关闭。请核对全屏窗口。其余已应用 %d 个窗口仍受保护。", ok_count);
+    else if (kind == GUARD_SCOPE_ORIGINAL_CLOSED)
+        StringCchCopyW(out, cap, L"原窗口已关闭。请核对全屏窗口。");
+    else if (kind == GUARD_SCOPE_UNCERTAIN)
+        StringCchCopyW(out, cap, L"全屏待确认。请核对当前窗口。");
+    else out[0] = L'\0';
+}
 
 static bool make_dir(const wchar_t* path) {
     return CreateDirectoryW(path, NULL) != 0 || GetLastError() == ERROR_ALREADY_EXISTS;
@@ -694,17 +716,27 @@ int main(int argc, char** argv) {
         pump_ms(350);
         HWND list = GetDlgItem(panel, IDC_WINDOWS);
         HWND apply = GetDlgItem(panel, IDC_APPLY_CHANGE);
-        wchar_t st[1024] = { 0 }, hint[512] = { 0 };
+        wchar_t st[1024] = { 0 }, hint[512] = { 0 }, sum[256] = { 0 };
         CHECK(SendMessageW(list, LB_GETCOUNT, 0, 0) == 2, "r5 state fixture lists two windows");
         SendMessageW(list, LB_SETCURSEL, 0, 0);
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDC_WINDOWS, LBN_SELCHANGE), (LPARAM)list);
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
-        pump_ms(250);
+        pump_ms(150);
+        /* 模拟 worker 尚未返回成功：active+pending，ok=0。 */
+        g_vis_status.active = 1;
+        g_vis_status.pending = 1;
+        g_vis_status.ok = 0;
+        g_vis_status.fail = 0;
+        notify_refresh_status(&ctx);
+        pump_ms(150);
         GetDlgItemTextW(panel, IDC_PROTECT_STATUS, st, 1024);
         GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint, 512);
-        CHECK(wcsstr(st, L"当前操作：处理中") != NULL && wcsstr(hint, L"正在应用保护") != NULL &&
-              wcsstr(hint, L"正在保护此窗口") == NULL,
-              "r5 applying screenshot text is consistent without claiming protection");
+        GetDlgItemTextW(panel, IDC_SUMMARY_HINT, sum, 256);
+        CHECK(wcscmp(hint, L"正在应用，请稍候") == 0 &&
+              wcsstr(sum, L"处理中 1 个") != NULL &&
+              wcsstr(st, L"当前操作") == NULL && wcsstr(st, L"当前有效保护") == NULL &&
+              wcsstr(hint, L"成功") == NULL,
+              "r5 applying follows two-line contract and never claims success");
         SetFocus(apply);
         pump_ms(100);
         CHECK(GetFocus() == apply && IsWindowEnabled(apply) &&
@@ -726,9 +758,12 @@ int main(int argc, char** argv) {
         pump_ms(250);
         GetDlgItemTextW(panel, IDC_PROTECT_STATUS, st, 1024);
         GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint, 512);
-        CHECK(wcsstr(st, L"当前操作：失败") != NULL && wcsstr(st, L"当前有效保护") != NULL &&
-              wcsstr(st, L"成功") == NULL && wcsstr(hint, L"无法保护所选窗口") != NULL,
-              "r5 switch failure shows B failure plus A effective state");
+        GetDlgItemTextW(panel, IDC_SUMMARY_HINT, sum, 256);
+        CHECK(wcscmp(hint, L"此窗口应用失败，请重试") == 0 &&
+              wcsstr(st, L"失败原因") != NULL && wcsstr(st, L"无法保护所选窗口") != NULL &&
+              wcsstr(sum, L"已应用 1 个") != NULL &&
+              wcsstr(st, L"当前操作") == NULL && wcsstr(st, L"当前有效保护") == NULL,
+              "r5 switch failure: line1 B retry, detail reason, summary keeps A applied");
         SetFocus(apply);
         pump_ms(100);
         CHECK(GetFocus() == apply && IsWindowEnabled(apply) &&
@@ -742,20 +777,129 @@ int main(int argc, char** argv) {
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDC_WINDOWS, LBN_SELCHANGE), (LPARAM)list);
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDC_APPLY_CHANGE, BN_CLICKED), (LPARAM)apply);
         pump_ms(200);
+        GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint, 512);
+        CHECK(wcscmp(hint, L"已停止") == 0,
+              "r5 stop click immediately shows stopped first line");
         SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDCANCEL, BN_CLICKED), 0);
         ShowWindow(panel, SW_SHOW);
         SetForegroundWindow(panel);
         pump_ms(400);
         HWND refresh = GetDlgItem(panel, IDC_REFRESH);
         GetDlgItemTextW(panel, IDC_PROTECT_STATUS, st, 1024);
+        GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint, 512);
+        GetDlgItemTextW(panel, IDC_SUMMARY_HINT, sum, 256);
         CHECK(SendMessageW(list, LB_GETCURSEL, 0, 0) == LB_ERR &&
               IsWindowEnabled(apply) == FALSE &&
-              wcsstr(st, L"当前操作：已停止") != NULL &&
-              wcsstr(st, L"成功") == NULL && wcsstr(st, L"失败") == NULL,
-              "r5 stopped reopen text/selection/button agree");
+              wcscmp(hint, L"尚未选择窗口") == 0 &&
+              wcscmp(sum, L"选择窗口后点击应用") == 0 &&
+              wcsstr(st, L"当前操作") == NULL,
+              "r5 reopen after stop clears selection and shows no-selection two-line copy");
         CHECK(GetFocus() == refresh, "r5 stopped reopen focus is visible refresh tabstop");
         check_dialog_children(panel, "r5_stopped_reopen");
         CHECK(capture_window(panel, L"r5_stopped_reopen"), "capture r5_stopped_reopen");
+        DestroyWindow(panel);
+        pump_ms(200);
+        destroy_fake_windows();
+    }
+
+    // 2d) Fullscreen scope long-copy visual check: reason + remaining applied count.
+    {
+        write_fixture(L"r7_scope", NULL, ini);
+        ZeroMemory(&ctx, sizeof(ctx));
+        ctx.instance = inst;
+        config_load(&ctx);
+        notify_init(&ctx);
+        g_vis_armed = true;
+        g_vis_reject_arm = false;
+        g_list_window_count = 0;
+        clear_fake_apps();
+        g_list_windows[g_list_window_count++] = r4_popup(L"窗口 A", 80, 120, 4801, L"示例应用A.exe");
+        g_vis_target = g_list_windows[0];
+        ZeroMemory(&g_vis_status, sizeof(g_vis_status));
+        g_vis_status.active = 1;
+        g_vis_status.ok = 1;
+        ZeroMemory(&g_vis_scope, sizeof(g_vis_scope));
+        g_vis_scope.kind = GUARD_SCOPE_ORIGINAL_CLOSED;
+        g_vis_scope.source_hwnd = g_vis_target;
+        g_vis_scope.event_id = 1;
+        panel = CreateDialogParamW(inst, MAKEINTRESOURCEW(IDD_CONTROL_PANEL), NULL,
+                                   dlg_proc, (LPARAM)&ctx);
+        ctx.panel_ctx.panel_hwnd = panel;
+        ShowWindow(panel, SW_SHOW);
+        SetForegroundWindow(panel);
+        pump_ms(350);
+        notify_refresh_status(&ctx);
+        pump_ms(200);
+        wchar_t st[1024] = { 0 }, hint[512] = { 0 }, sum7[256] = { 0 };
+        GetDlgItemTextW(panel, IDC_PROTECT_STATUS, st, 1024);
+        GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint, 512);
+        GetDlgItemTextW(panel, IDC_SUMMARY_HINT, sum7, 256);
+        CHECK(wcscmp(hint, L"原窗口已关闭，请核对全屏") == 0 &&
+              wcsstr(sum7, L"请刷新列表并核对全屏窗口") != NULL &&
+              wcsstr(sum7, L"已应用 1 个") != NULL &&
+              wcsstr(st, L"原窗口已关闭") == NULL && wcsstr(st, L"当前操作") == NULL,
+              "r7 scope copy on line1, guide+summary on line2, detail does not duplicate");
+        struct notify_view sv;
+        notify_get_view(&ctx, NULL, &sv);
+        CHECK(sv.scope_kind == GUARD_SCOPE_ORIGINAL_CLOSED, "r7 scope state shared with tray view");
+        check_dialog_children(panel, "r7_scope_closed");
+        CHECK(capture_window(panel, L"r7_scope_closed"), "capture r7_scope_closed");
+        ZeroMemory(&g_vis_scope, sizeof(g_vis_scope));
+        DestroyWindow(panel);
+        pump_ms(200);
+        destroy_fake_windows();
+    }
+
+    // 2e) U8: announcement/update/diagnostic/failure coexist in detail area,
+    // long mixed copy must not truncate or overlap at the current DPI.
+    {
+        write_fixture(L"r8_mixed", NULL, ini);
+        ZeroMemory(&ctx, sizeof(ctx));
+        ctx.instance = inst;
+        config_load(&ctx);
+        notify_init(&ctx);
+        g_vis_armed = true;
+        g_vis_reject_arm = false;
+        g_list_window_count = 0;
+        clear_fake_apps();
+        g_list_windows[g_list_window_count++] =
+            r4_popup(L"窗口 A", 80, 120, 4801, L"示例应用A.exe");
+        g_vis_target = g_list_windows[0];
+        ZeroMemory(&g_vis_status, sizeof(g_vis_status));
+        g_vis_status.active = 2;
+        g_vis_status.ok = 1;
+        g_vis_status.fail = 1;
+        g_vis_status.degraded_err = 8;
+        panel = CreateDialogParamW(inst, MAKEINTRESOURCEW(IDD_CONTROL_PANEL), NULL,
+                                   dlg_proc, (LPARAM)&ctx);
+        ctx.panel_ctx.panel_hwnd = panel;
+        ShowWindow(panel, SW_SHOW);
+        SetForegroundWindow(panel);
+        pump_ms(350);
+        HWND list8 = GetDlgItem(panel, IDC_WINDOWS);
+        SendMessageW(list8, LB_SETCURSEL, 0, 0);
+        SendMessageW(panel, WM_COMMAND, MAKEWPARAM(IDC_WINDOWS, LBN_SELCHANGE), (LPARAM)list8);
+        notify_operation_failed(&ctx, g_vis_target,
+            L"无法保护所选窗口（分层窗口错误 8：sample.exe）；请确认窗口可捕获后重试或换选其他窗口。");
+        notify_set_notice_text(L"公告：1.2.4 体验修复说明，包含较长的一行公告文本用于检查换行与截断表现。");
+        notify_set_update_text(L"更新：发现新版本 1.2.4，可在网络空闲时下载并查看更新说明。");
+        notify_set_diag_text(L"诊断包：已生成 diag-20261230.zip，可在诊断菜单导出并发送给支持人员。");
+        notify_refresh_status(&ctx);
+        pump_ms(250);
+        wchar_t st8[1024] = { 0 }, hint8[512] = { 0 }, sum8[256] = { 0 };
+        GetDlgItemTextW(panel, IDC_PROTECT_STATUS, st8, 1024);
+        GetDlgItemTextW(panel, IDC_SCOPE_HINT, hint8, 512);
+        GetDlgItemTextW(panel, IDC_SUMMARY_HINT, sum8, 256);
+        CHECK(wcscmp(hint8, L"此窗口应用失败，请重试") == 0,
+              "U8 line1 keeps selected-window failure wording");
+        CHECK(wcsstr(sum8, L"已应用 1 个") != NULL && wcsstr(sum8, L"失败 1 个") != NULL,
+              "U8 line2 keeps mixed roster summary");
+        CHECK(wcsstr(st8, L"失败原因") != NULL && wcsstr(st8, L"公告：") != NULL &&
+              wcsstr(st8, L"更新：") != NULL && wcsstr(st8, L"诊断包：") != NULL,
+              "U8 detail area coexists failure reason, notice, update and diagnostic");
+        CHECK(check_dialog_children(panel, "r8_mixed") >= 8,
+              "U8 mixed long content lays out without clipping");
+        CHECK(capture_window(panel, L"r8_mixed"), "capture r8_mixed");
         DestroyWindow(panel);
         pump_ms(200);
         destroy_fake_windows();

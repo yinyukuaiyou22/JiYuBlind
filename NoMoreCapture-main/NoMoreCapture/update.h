@@ -17,8 +17,9 @@ struct context;
 /* 命令行 --apply-update 助手模式：返回 -1 表示不是更新模式，>=0 表示已处理并应退出 */
 int update_try_command_line(void);
 
-/* 启动最早阶段：检查 pending 更新并拉起新 exe 助手；返回 true 表示当前进程应退出 */
-bool update_apply_pending_early(void);
+/* 启动最早阶段：检查 pending 更新并拉起新 exe 助手；返回 true 表示当前进程应退出。
+   background_mode=true 时把 --background 传给更新助手和新 exe，替换后仍驻留托盘。 */
+bool update_apply_pending_early(bool background_mode);
 
 /* 启动生命周期的两个挂点 */
 void update_after_tel_init(struct context* ctx);

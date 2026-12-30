@@ -13,8 +13,8 @@
 #define TEL_LVL_ERR  3
 
 /* 与 NoMoreCapture.rc / payload.rc 的版本资源保持一致 */
-#define JYB_VERSION_STR "1.2.3"
-#define JYB_VERSION_WSTR L"1.2.3"
+#define JYB_VERSION_STR "1.2.4"
+#define JYB_VERSION_WSTR L"1.2.4"
 
 /* 构建期可覆盖的默认上报端点：不写 ini 时用这里的值。
    在 vcxproj 的 PreprocessorDefinitions 里加

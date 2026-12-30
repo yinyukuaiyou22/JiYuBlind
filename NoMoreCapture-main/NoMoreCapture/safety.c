@@ -13,8 +13,6 @@
 static DWORD WINAPI safety_watchdog_proc(LPVOID param) {
     struct context* ctx = (struct context*)param;
     DWORD last_stall_log = 0;
-    DWORD start_tick = GetTickCount();
-    DWORD last_unarmed_remind = 0;
     if (ctx == NULL) return 0;
     for (;;) {
         if (WaitForSingleObject(ctx->safety.watchdog_stop, 5000) == WAIT_OBJECT_0) break;
@@ -25,14 +23,9 @@ static DWORD WINAPI safety_watchdog_proc(LPVOID param) {
         LeaveCriticalSection(&ctx->guard.lock);
         DWORD now = GetTickCount();
         if (!armed) {
-            /* 启动 60 秒仍未点“应用”：托盘气泡提醒，之后每 10 分钟最多一次 */
-            if ((DWORD)(now - start_tick) >= 60000 &&
-                (last_unarmed_remind == 0 || (DWORD)(now - last_unarmed_remind) >= 600000)) {
-                last_unarmed_remind = now;
-                notify_balloon_async(ctx, L"JiYuBlind - 未开启保护",
-                                     L"当前还未开启防录屏保护：请打开控制面板选择一个窗口并点击“应用”。",
-                                     NIIF_WARNING);
-            }
+            /* U1 与通知规则：正常启动未开启时不弹催促气泡，未开启/已停止状态由面板
+               （“选择窗口后点击应用”“已停止”）和托盘表达；用户主动停止后也不再催促。
+               看门狗仅保留卡顿检测节拍。 */
             continue;
         }
         if (last_tick == 0) continue;
@@ -54,12 +47,14 @@ UINT safety_show_panel_message(void) {
     return msg;
 }
 
-bool safety_acquire_single_instance(struct context* ctx) {
+bool safety_acquire_single_instance(struct context* ctx, bool background_mode) {
     HANDLE mutex = CreateMutexW(NULL, TRUE, L"Local\\JiYuBlind.Host");
     if (mutex == NULL) return true;   /* 无法创建互斥量时不阻塞主功能 */
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(mutex);
-        PostMessageW(HWND_BROADCAST, safety_show_panel_message(), 0, 0);
+        /* 后台/非交互启动（如开机自启再次触发）只通知已有实例，不唤出面板、不抢前台 */
+        PostMessageW(HWND_BROADCAST, safety_show_panel_message(), 0,
+                     background_mode ? SAFETY_SHOW_PANEL_SILENT : 0);
         return false;
     }
     if (ctx != NULL) ctx->safety.single_mutex = mutex;
@@ -87,10 +82,11 @@ static bool registry_autostart_matches(const wchar_t* expected, bool* out_exists
 
 bool safety_autostart_apply(struct context* ctx, bool enable) {
     wchar_t exe[MAX_PATH] = { 0 };
-    wchar_t quoted[MAX_PATH + 4] = { 0 };
+    wchar_t quoted[MAX_PATH + 32] = { 0 };
     DWORD len = GetModuleFileNameW(NULL, exe, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) return false;
-    StringCchPrintfW(quoted, sizeof(quoted) / sizeof(quoted[0]), L"\"%s\"", exe);
+    /* 开机自启属于后台启动：带 --background 只驻留托盘，不显示任何窗口、不抢前台 */
+    StringCchPrintfW(quoted, sizeof(quoted) / sizeof(quoted[0]), L"\"%s\" --background", exe);
     bool exists = false;
     bool matches = registry_autostart_matches(enable ? quoted : L"", &exists);
     if (matches) return true;
@@ -154,9 +150,9 @@ void safety_on_power(struct context* ctx, WPARAM wparam) {
         tel_event(TEL_LVL_INFO, "power.resume", "", "system resume",
                   (long)wparam, 0, 0);
         if (ctx->guard.armed) {
+            /* U5：恢复后只发起重新校验，不提前弹“已恢复/已应用”；处理中状态由面板/托盘表达，
+               真正失败时由 guard 降级提醒（同一异常仅一次）。 */
             guard_force_reapply(ctx);
-            notify_balloon_async(ctx, L"JiYuBlind",
-                                 L"电脑已从休眠/睡眠恢复，正在重新校验并应用保护", NIIF_INFO);
         }
         safety_update_power(ctx);
         notify_refresh_status_async(ctx);
@@ -182,9 +178,9 @@ void safety_on_session(struct context* ctx, WPARAM wparam) {
     tel_event(TEL_LVL_INFO, "session.change", "", msg, (long)wparam, reapply ? 1 : 0, 0);
     if (ctx->guard.armed) {
         if (reapply) {
+            /* U5：会话切换/解锁后仅重新下发，未收到成功结果前不得提示“已应用”；
+               正常恢复不弹气泡，状态变化走 notify_refresh。 */
             guard_force_reapply(ctx);
-            notify_balloon_async(ctx, L"JiYuBlind",
-                                 L"会话已切换，已重新校验并应用保护", NIIF_INFO);
         }
         else {
             guard_kick(ctx);
@@ -215,16 +211,52 @@ bool safety_confirm_exit(struct context* ctx, HWND owner) {
     ZeroMemory(&st, sizeof(st));
     guard_get_status(ctx, &st);
     wchar_t text[512];
+    wchar_t summary[256];
+    summary[0] = L'\0';
+    /* U5：退出确认必须区分“已收到成功结果（已应用）”与“仍在处理中/失败”，
+       只有处理中项时不得使用“正在保护”这类已成功口吻。 */
     if (st.fail > 0) {
+        if (st.ok > 0 && st.pending > 0) {
+            StringCchPrintfW(summary, ARRAYSIZE(summary),
+                L"已应用 %d 个，处理中 %d 个，失败 %d 个", st.ok, st.pending, st.fail);
+        }
+        else if (st.ok > 0) {
+            StringCchPrintfW(summary, ARRAYSIZE(summary),
+                L"已应用 %d 个，失败 %d 个", st.ok, st.fail);
+        }
+        else if (st.pending > 0) {
+            StringCchPrintfW(summary, ARRAYSIZE(summary),
+                L"处理中 %d 个，失败 %d 个（均未确认成功）", st.pending, st.fail);
+        }
+        else {
+            StringCchPrintfW(summary, ARRAYSIZE(summary), L"%d 个窗口应用失败", st.fail);
+        }
         StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
-            L"当前保护的目标窗口出现异常（错误码 %lu）。\n"
-            L"退出后会撤销保护，确定退出吗？",
-            (unsigned long)st.degraded_err);
+            L"当前保护状态：%ls（错误码 %lu）。\n"
+            L"可先在控制面板查看原因并重试；退出后会撤销保护，确定退出吗？",
+            summary, (unsigned long)st.degraded_err);
     }
-    else if (st.active > 1) {
+    else if (st.pending > 0 && st.ok == 0) {
         StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
-            L"当前正在保护 %d 个窗口。\n退出后会撤销保护，确定退出吗？",
-            st.active);
+            L"当前有 %d 个窗口正在应用保护，尚未收到成功确认。\n"
+            L"退出后会撤销保护，确定退出吗？", st.pending);
+    }
+    else if (st.ok > 0 && st.pending > 0) {
+        StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
+            L"当前已应用 %d 个窗口，另有 %d 个正在处理中（尚未确认成功）。\n"
+            L"退出后会撤销保护，确定退出吗？", st.ok, st.pending);
+    }
+    else if (st.ok > 1) {
+        StringCchPrintfW(text, sizeof(text) / sizeof(text[0]),
+            L"当前已应用并保护 %d 个窗口。\n退出后会撤销保护，确定退出吗？", st.ok);
+    }
+    else if (st.ok == 1) {
+        StringCchCopyW(text, sizeof(text) / sizeof(text[0]),
+            L"当前已应用并保护所选窗口。\n退出后会撤销保护，确定退出吗？");
+    }
+    else if (st.active > 0) {
+        StringCchCopyW(text, sizeof(text) / sizeof(text[0]),
+            L"当前窗口正在处理中，尚未确认保护成功。\n退出后会撤销保护，确定退出吗？");
     }
     else {
         StringCchCopyW(text, sizeof(text) / sizeof(text[0]),

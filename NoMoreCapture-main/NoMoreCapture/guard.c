@@ -40,16 +40,23 @@ enum {
 
 static DWORD guard_last_summary = 0;  /* 上一分钟汇总的 tick */
 
+/* 最后一个名单窗口意外关闭：与用户主动停止区分，供面板/托盘持续显示“已无保护窗口”。
+   仅在 guard_tick 检测到关闭且名单清空时置位，用户停止/重新应用/关闭程序时清除。 */
+static bool g_last_target_gone = false;
+static DWORD g_last_gone_event_id = 0;
+
+/* 错误 8 降级气泡按“同一持续失败 episode”只提醒一次；出现成功结果且全局无失败后复位。 */
+static bool g_degraded_balloon_alerted = false;
+
+static void guard_scope_clear_locked(struct guard_ctx* g);
+static void guard_scope_evaluate(struct context* ptr_ctx);
+
 static DWORD guard_affinity(struct context* ptr_ctx) {
     return (CHECK_BIT(ptr_ctx->panel_ctx.bitwise, g_f_d) != 0) ? WDA_EXCLUDEFROMCAPTURE : WDA_MONITOR;
 }
 
-static bool guard_is_system_window(struct context* ptr_ctx, HWND hwnd) {
-    wchar_t cls[64] = { 0 };
-    if (hwnd == NULL) return true;
-    if (hwnd == ptr_ctx->window_hwnd || hwnd == ptr_ctx->panel_ctx.panel_hwnd) return true;
-    if (decoy_is_own_window(ptr_ctx, hwnd)) return true;
-    GetClassNameW(hwnd, cls, 64);
+static bool guard_is_system_class(const wchar_t* cls) {
+    if (cls == NULL) return false;
     return wcscmp(cls, L"Progman") == 0 ||
            wcscmp(cls, L"WorkerW") == 0 ||
            wcscmp(cls, L"Shell_TrayWnd") == 0 ||
@@ -59,6 +66,63 @@ static bool guard_is_system_window(struct context* ptr_ctx, HWND hwnd) {
            wcscmp(cls, L"ApplicationFrameWindow") == 0 ||
            wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") == 0 ||
            wcscmp(cls, L"MultitaskingViewFrame") == 0;
+}
+
+static bool guard_is_system_window(struct context* ptr_ctx, HWND hwnd) {
+    wchar_t cls[64] = { 0 };
+    if (hwnd == NULL) return true;
+    if (hwnd == ptr_ctx->window_hwnd || hwnd == ptr_ctx->panel_ctx.panel_hwnd) return true;
+    if (decoy_is_own_window(ptr_ctx, hwnd)) return true;
+    GetClassNameW(hwnd, cls, 64);
+    return guard_is_system_class(cls);
+}
+
+/* 纯几何判定：比较窗口与所在显示器的物理像素矩形（副屏在左侧时为负坐标）。
+   最大化（zoomed）优先判为 MAXIMIZED，避免自动隐藏任务栏时把最大化误判成全屏。 */
+int guard_classify_window_rect(const RECT* win, const RECT* monitor,
+                               bool zoomed, bool rect_ok, bool monitor_ok) {
+    const LONG tol = 2;
+    if (win == NULL || monitor == NULL || !rect_ok || !monitor_ok) return GUARD_DISPLAY_UNKNOWN;
+    if (monitor->right <= monitor->left || monitor->bottom <= monitor->top) return GUARD_DISPLAY_UNKNOWN;
+    if (zoomed) return GUARD_DISPLAY_MAXIMIZED;
+    if (win->left <= monitor->left + tol && win->top <= monitor->top + tol &&
+        win->right >= monitor->right - tol && win->bottom >= monitor->bottom - tol)
+        return GUARD_DISPLAY_FULLSCREEN;
+    return GUARD_DISPLAY_NORMAL;
+}
+
+int guard_window_display_mode(HWND hwnd) {
+    struct guard_window_probe p;
+    if (hwnd == NULL || !guard_plat_probe_window(hwnd, &p)) return GUARD_DISPLAY_UNKNOWN;
+    if (p.iconic) return GUARD_DISPLAY_NORMAL;
+    if (!p.rect_ok || !p.monitor_ok) return GUARD_DISPLAY_UNKNOWN;
+    return guard_classify_window_rect(&p.rect, &p.monitor_rect, p.zoomed, p.rect_ok, p.monitor_ok);
+}
+
+void guard_scope_format_text(int kind, int ok_count, wchar_t* out, size_t cap) {
+    if (out == NULL || cap == 0) return;
+    if (kind == GUARD_SCOPE_UNJOINED_FULLSCREEN) {
+        StringCchCopyW(out, cap, L"全屏窗口尚未加入。请刷新列表，选择该窗口并点击应用。");
+    }
+    else if (kind == GUARD_SCOPE_ORIGINAL_CLOSED) {
+        if (ok_count > 0) {
+            StringCchPrintfW(out, cap,
+                L"原窗口已关闭。请核对全屏窗口。其余已应用 %d 个窗口仍受保护。", ok_count);
+        }
+        else {
+            StringCchCopyW(out, cap, L"原窗口已关闭。请核对全屏窗口。");
+        }
+    }
+    else if (kind == GUARD_SCOPE_UNCERTAIN) {
+        StringCchCopyW(out, cap, L"全屏待确认。请核对当前窗口。");
+    }
+    else if (kind == GUARD_SCOPE_NO_WINDOWS) {
+        StringCchCopyW(out, cap,
+            L"已无保护窗口：最后一个受保护窗口已关闭，保护已停止。请刷新列表后重新选择窗口并点击应用。");
+    }
+    else {
+        out[0] = L'\0';
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -147,6 +211,8 @@ static void guard_queue_job_locked(struct context* ptr_ctx, DWORD pid, HWND hwnd
     slot->pending = 1;
     slot->last_try = 0;
     slot->last_err = 0;
+    slot->generation = ptr_ctx->guard.generation;
+    slot->job_seq = ++ptr_ctx->guard.job_counter;
 }
 
 static void guard_run_pending(struct context* ptr_ctx) {
@@ -154,15 +220,23 @@ static void guard_run_pending(struct context* ptr_ctx) {
     for (i = 0; i < GUARD_MAX_PIDS; i++) {
         struct guard_pid_state job;
         bool has = false;
+        bool run = true;
 
         EnterCriticalSection(&ptr_ctx->guard.lock);
         if (ptr_ctx->guard.pids[i].pending && ptr_ctx->guard.pids[i].hwnd != NULL) {
             ptr_ctx->guard.pids[i].pending = 0;
             job = ptr_ctx->guard.pids[i];
             has = true;
+            /* 停止全部/单项移除后，旧代次的“应用保护”作业不得再注入。 */
+            if (job.want != WDA_NONE &&
+                (job.generation != ptr_ctx->guard.generation ||
+                 !guard_entry_exists_locked(ptr_ctx, job.hwnd))) {
+                run = false;
+            }
         }
         LeaveCriticalSection(&ptr_ctx->guard.lock);
         if (!has) continue;
+        if (!run) continue;
         if (!IsWindow(job.hwnd)) continue;   /* 窗口没了：下一拍重新找一个 */
 
         {
@@ -178,7 +252,9 @@ static void guard_run_pending(struct context* ptr_ctx) {
             EnterCriticalSection(&ptr_ctx->guard.lock);
             {
                 struct guard_pid_state* slot = guard_find_slot_locked(ptr_ctx, job.pid, job.hwnd);
-                if (slot != NULL) {
+                bool stale = job.generation != ptr_ctx->guard.generation ||
+                             slot == NULL || slot->job_seq != job.job_seq;
+                if (slot != NULL && !stale) {
                     bool release_slot = (job.want == WDA_NONE &&
                         !guard_entry_exists_locked(ptr_ctx, job.hwnd));
                     slot->ok = ok;
@@ -193,28 +269,34 @@ static void guard_run_pending(struct context* ptr_ctx) {
                 }
             }
             LeaveCriticalSection(&ptr_ctx->guard.lock);
+            if (job.generation != ptr_ctx->guard.generation) continue; /* 迟到结果不进入状态/提示 */
             /* 只在失败状态变化/错误码变化时记一条降级事件，避免每 15 秒刷屏 */
             if (!ok && job.want != WDA_NONE && (!job.ok || job.last_err != err)) {
                 tel_event(TEL_LVL_WARN, "guard.degraded", img,
                           err == 8 ? "wda_error_8" : "affinity_failed",
                           (long)job.pid, (long)job.want, (long)err);
-                if (err == 8) {
-                    static DWORD last_degraded_balloon = 0;
-                    DWORD now_tick = GetTickCount();
-                    if (last_degraded_balloon == 0 ||
-                        (DWORD)(now_tick - last_degraded_balloon) >= 300000) {
-                        wchar_t wimg[64] = { 0 };
-                        last_degraded_balloon = now_tick;
-                        MultiByteToWideChar(CP_UTF8, 0, img, -1, wimg,
-                                            (int)(sizeof(wimg) / sizeof(wimg[0])) - 1);
-                        wchar_t msg[256];
-                        StringCchPrintfW(msg, sizeof(msg) / sizeof(msg[0]),
-                            L"有窗口无法防录屏：%ls（分层窗口，错误 8）；详情见控制面板状态",
-                            wimg[0] ? wimg : L"未知程序");
-                        notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护降级", msg, NIIF_WARNING);
-                    }
+                /* U5：同一持续失败 episode 只提醒一次；失败解除（全部成功且无处理中）后复位，
+                   再次出现允许重新提醒。不再按 5 分钟周期重复弹窗。 */
+                if (err == 8 && !g_degraded_balloon_alerted) {
+                    wchar_t wimg[64] = { 0 };
+                    g_degraded_balloon_alerted = true;
+                    MultiByteToWideChar(CP_UTF8, 0, img, -1, wimg,
+                                        (int)(sizeof(wimg) / sizeof(wimg[0])) - 1);
+                    wchar_t msg[256];
+                    StringCchPrintfW(msg, sizeof(msg) / sizeof(msg[0]),
+                        L"有窗口无法防录屏：%ls（分层窗口，错误 8）；可在控制面板查看原因并重试。",
+                        wimg[0] ? wimg : L"未知程序");
+                    notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护降级", msg, NIIF_WARNING);
                 }
                 notify_refresh_status_async(ptr_ctx);
+            }
+            else if (ok && job.want != WDA_NONE) {
+                struct guard_status_snapshot ok_st;
+                ZeroMemory(&ok_st, sizeof(ok_st));
+                guard_get_status(ptr_ctx, &ok_st);
+                if (ok_st.fail == 0 && ok_st.pending == 0) {
+                    g_degraded_balloon_alerted = false;
+                }
             }
         }
     }
@@ -271,6 +353,8 @@ static void guard_request_pid(struct context* ptr_ctx, DWORD pid, HWND hwnd, DWO
     }
     slot->want = want;
     slot->pending = 1;
+    slot->generation = ptr_ctx->guard.generation;
+    slot->job_seq = ++ptr_ctx->guard.job_counter;
     LeaveCriticalSection(&ptr_ctx->guard.lock);
     SetEvent(ptr_ctx->guard.wake);
 }
@@ -551,11 +635,22 @@ bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd) {
     ptr_ctx->guard.armed = true;
     ptr_ctx->guard.last_force = GetTickCount();
     guard_queue_job_locked(ptr_ctx, pid, target, WDA_EXCLUDEFROMCAPTURE);
+    if (ptr_ctx->guard.scope.has_closed && fresh.exe[0] != L'\0' &&
+        _wcsicmp(ptr_ctx->guard.scope.closed_exe, fresh.exe) == 0) {
+        ptr_ctx->guard.scope.has_closed = false;
+        ptr_ctx->guard.scope.closed_hwnd = NULL;
+        ptr_ctx->guard.scope.closed_exe[0] = L'\0';
+    }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    /* 新的应用会话开始：清除“最后目标消失”标记与降级提醒 episode。 */
+    g_last_target_gone = false;
+    g_degraded_balloon_alerted = false;
 
     tel_event(TEL_LVL_INFO, "guard.apply", "", idx >= 0 ? "refreshed target" : "added target",
               (long)pid, (long)ptr_ctx->guard.count, 0);
     if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
+    guard_scope_evaluate(ptr_ctx);
     notify_refresh_status_async(ptr_ctx);
     safety_update_power(ptr_ctx);
     return true;
@@ -564,6 +659,8 @@ bool guard_arm_window(struct context* ptr_ctx, HWND target_hwnd) {
 bool guard_disarm_window(struct context* ptr_ctx, HWND target_hwnd) {
     DWORD old_pid = 0;
     bool was_active = false;
+    bool scope_changed = false;
+    wchar_t old_exe[MAX_PATH] = { 0 };
     if (ptr_ctx == NULL) return false;
     if (target_hwnd == NULL) return false;
 
@@ -572,17 +669,40 @@ bool guard_disarm_window(struct context* ptr_ctx, HWND target_hwnd) {
         int idx = guard_entry_index_locked(ptr_ctx, target_hwnd);
         if (idx >= 0) {
             old_pid = ptr_ctx->guard.entries[idx].pid;
+            StringCchCopyW(old_exe, ARRAYSIZE(old_exe), ptr_ctx->guard.entries[idx].exe);
             was_active = true;
             guard_remove_entry_locked(ptr_ctx, target_hwnd);
             guard_release_target_locked(ptr_ctx, target_hwnd, old_pid);
         }
         ptr_ctx->guard.dirty = 0;
+        /* 用户取消单项：清除与该窗口对应的待确认状态，不因后续切换自动恢复。 */
+        if (ptr_ctx->guard.scope.has_closed && old_exe[0] != L'\0' &&
+            _wcsicmp(ptr_ctx->guard.scope.closed_exe, old_exe) == 0) {
+            ptr_ctx->guard.scope.has_closed = false;
+            ptr_ctx->guard.scope.closed_hwnd = NULL;
+            ptr_ctx->guard.scope.closed_exe[0] = L'\0';
+            scope_changed = true;
+        }
+        if (ptr_ctx->guard.scope.active &&
+            (ptr_ctx->guard.scope.source_hwnd == target_hwnd ||
+             ptr_ctx->guard.scope.candidate_hwnd == target_hwnd)) {
+            ptr_ctx->guard.scope.kind = GUARD_SCOPE_NONE;
+            ptr_ctx->guard.scope.active = false;
+            ptr_ctx->guard.scope.candidate_hwnd = NULL;
+            ptr_ctx->guard.scope.source_hwnd = NULL;
+            scope_changed = true;
+        }
     }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    /* 用户主动取消单项：若此前是“最后目标意外消失”状态，以用户操作为准清除。 */
+    g_last_target_gone = false;
+    g_degraded_balloon_alerted = false;
 
     if (was_active) {
         tel_event(TEL_LVL_INFO, "guard.stop", "", "removed target", (long)old_pid, 0, 0);
         if (ptr_ctx->guard.wake != NULL) SetEvent(ptr_ctx->guard.wake);
+        if (!scope_changed) guard_scope_evaluate(ptr_ctx);
         notify_refresh_status_async(ptr_ctx);
         safety_update_power(ptr_ctx);
     }
@@ -603,9 +723,15 @@ bool guard_disarm_all(struct context* ptr_ctx) {
     }
     ptr_ctx->guard.count = 0;
     ptr_ctx->guard.armed = false;
+    ptr_ctx->guard.generation++;
+    guard_scope_clear_locked(&ptr_ctx->guard);
     ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
     ptr_ctx->guard.dirty = 0;
     LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    /* 用户主动停止全部：清除“最后目标意外消失”标记，停止后不得再显示已无保护窗口。 */
+    g_last_target_gone = false;
+    g_degraded_balloon_alerted = false;
 
     if (was_active) {
         tel_event(TEL_LVL_INFO, "guard.stop", "", "stopped all targets", removed, 0, 0);
@@ -692,6 +818,327 @@ void guard_get_target_status(struct context* ptr_ctx, HWND target_hwnd,
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* 全屏范围检测（仅在已启用保护时运行）                                  */
+/* ------------------------------------------------------------------ */
+
+struct guard_scope_item {
+    HWND hwnd;
+    DWORD pid;
+    wchar_t exe[MAX_PATH];
+    wchar_t title[256];
+    int mode;
+};
+
+struct guard_scope_listed {
+    HWND hwnd;
+    DWORD pid;
+    wchar_t exe[MAX_PATH];
+    wchar_t title[256];
+    int mode;
+    bool unknown;
+};
+
+struct guard_scope_scan {
+    struct context* ptr_ctx;
+    const struct guard_entry* entries;
+    int entry_count;
+    bool has_closed;
+    wchar_t closed_exe[MAX_PATH];
+    struct guard_scope_item items[GUARD_MAX_ENTRIES];
+    int count;
+    bool overflow;
+};
+
+static bool guard_scope_scan_cb(const struct guard_window_probe* p, void* user) {
+    struct guard_scope_scan* scan = (struct guard_scope_scan*)user;
+    bool relevant = false;
+    if (scan == NULL || p == NULL || !p->valid) return true;
+    if (p->pid == 0 || p->pid == GetCurrentProcessId() || is_unsafe_process_pid(p->pid)) return true;
+    if (guard_is_system_class(p->cls)) return true;
+    if (scan->ptr_ctx != NULL &&
+        (p->hwnd == scan->ptr_ctx->window_hwnd || p->hwnd == scan->ptr_ctx->panel_ctx.panel_hwnd)) return true;
+    for (int i = 0; i < scan->entry_count; i++) {
+        if (scan->entries[i].hwnd == p->hwnd) return true;
+    }
+    if (scan->has_closed && p->exe[0] != L'\0' && _wcsicmp(p->exe, scan->closed_exe) == 0) relevant = true;
+    for (int i = 0; !relevant && i < scan->entry_count; i++) {
+        if (p->exe[0] != L'\0' && _wcsicmp(p->exe, scan->entries[i].exe) == 0) relevant = true;
+    }
+    if (!relevant) return true;
+    if (scan->count >= GUARD_MAX_ENTRIES) {
+        scan->overflow = true;
+        return true;
+    }
+    {
+        struct guard_scope_item* item = &scan->items[scan->count++];
+        ZeroMemory(item, sizeof(*item));
+        item->hwnd = p->hwnd;
+        item->pid = p->pid;
+        StringCchCopyW(item->exe, ARRAYSIZE(item->exe), p->exe);
+        StringCchCopyW(item->title, ARRAYSIZE(item->title), p->title);
+        item->mode = p->iconic ? GUARD_DISPLAY_NORMAL
+                               : guard_classify_window_rect(&p->rect, &p->monitor_rect, p->zoomed,
+                                                             p->rect_ok, p->monitor_ok);
+    }
+    return true;
+}
+
+static void guard_scope_clear_locked(struct guard_ctx* g) {
+    g->scope.kind = GUARD_SCOPE_NONE;
+    g->scope.active = false;
+    g->scope.candidate_hwnd = NULL;
+    g->scope.source_hwnd = NULL;
+    g->scope.has_closed = false;
+    g->scope.closed_hwnd = NULL;
+    g->scope.closed_exe[0] = L'\0';
+    g->scope.closed_tick = 0;
+}
+
+void guard_scope_clear(struct context* ptr_ctx) {
+    if (ptr_ctx == NULL) return;
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    guard_scope_clear_locked(&ptr_ctx->guard);
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+}
+
+void guard_get_scope_status(struct context* ptr_ctx, struct guard_scope_snapshot* out) {
+    if (out == NULL) return;
+    ZeroMemory(out, sizeof(*out));
+    if (ptr_ctx == NULL) return;
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    if (ptr_ctx->guard.scope.active) {
+        out->kind = ptr_ctx->guard.scope.kind;
+        out->candidate_hwnd = ptr_ctx->guard.scope.candidate_hwnd;
+        out->source_hwnd = ptr_ctx->guard.scope.source_hwnd;
+        out->event_id = ptr_ctx->guard.scope.event_id;
+    }
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+    /* 最后一个目标意外消失后 guard 已 disarm，scope 会被清空；用文件级标记
+       向面板/托盘持续提供“已无保护窗口”，直到用户主动停止或重新应用。 */
+    if (out->kind == GUARD_SCOPE_NONE && !ptr_ctx->guard.armed && g_last_target_gone) {
+        out->kind = GUARD_SCOPE_NO_WINDOWS;
+        out->event_id = g_last_gone_event_id;
+    }
+}
+
+static int guard_scope_count_same_exe(const struct guard_entry* entries, int n, const wchar_t* exe) {
+    int c = 0;
+    if (exe == NULL || exe[0] == L'\0') return 0;
+    for (int i = 0; i < n; i++) {
+        if (_wcsicmp(entries[i].exe, exe) == 0) c++;
+    }
+    return c;
+}
+
+/* 对当前名单做一次全屏范围判定：只报告有依据的关系，其余保持或交给用户核对。 */
+static void guard_scope_evaluate(struct context* ptr_ctx) {
+    struct guard_entry entries[GUARD_MAX_ENTRIES];
+    int n = 0;
+    bool armed = false;
+    bool has_closed = false;
+    wchar_t closed_exe[MAX_PATH] = { 0 };
+    HWND closed_hwnd = NULL;
+    struct guard_scope_listed listed[GUARD_MAX_ENTRIES];
+    struct guard_scope_scan scan;
+    int next_kind = GUARD_SCOPE_NONE;
+    HWND next_cand = NULL;
+    HWND next_src = NULL;
+
+    if (ptr_ctx == NULL) return;
+    EnterCriticalSection(&ptr_ctx->guard.lock);
+    armed = ptr_ctx->guard.armed;
+    n = ptr_ctx->guard.count;
+    if (n > GUARD_MAX_ENTRIES) n = GUARD_MAX_ENTRIES;
+    for (int i = 0; i < n; i++) entries[i] = ptr_ctx->guard.entries[i];
+    has_closed = ptr_ctx->guard.scope.has_closed;
+    StringCchCopyW(closed_exe, ARRAYSIZE(closed_exe), ptr_ctx->guard.scope.closed_exe);
+    closed_hwnd = ptr_ctx->guard.scope.closed_hwnd;
+    LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+    if (!armed || n == 0) {
+        EnterCriticalSection(&ptr_ctx->guard.lock);
+        if (ptr_ctx->guard.scope.active || ptr_ctx->guard.scope.kind != GUARD_SCOPE_NONE) {
+            ptr_ctx->guard.scope.kind = GUARD_SCOPE_NONE;
+            ptr_ctx->guard.scope.active = false;
+            ptr_ctx->guard.scope.candidate_hwnd = NULL;
+            ptr_ctx->guard.scope.source_hwnd = NULL;
+        }
+        if (!armed) guard_scope_clear_locked(&ptr_ctx->guard);
+        LeaveCriticalSection(&ptr_ctx->guard.lock);
+        return;
+    }
+
+    ZeroMemory(listed, sizeof(listed));
+    for (int i = 0; i < n; i++) {
+        struct guard_window_probe p;
+        listed[i].hwnd = entries[i].hwnd;
+        listed[i].pid = entries[i].pid;
+        StringCchCopyW(listed[i].exe, ARRAYSIZE(listed[i].exe), entries[i].exe);
+        listed[i].title[0] = L'\0';
+        listed[i].mode = GUARD_DISPLAY_UNKNOWN;
+        if (guard_plat_probe_window(entries[i].hwnd, &p)) {
+            StringCchCopyW(listed[i].exe, ARRAYSIZE(listed[i].exe), p.exe[0] ? p.exe : entries[i].exe);
+            StringCchCopyW(listed[i].title, ARRAYSIZE(listed[i].title), p.title);
+            if (p.iconic) listed[i].mode = GUARD_DISPLAY_NORMAL;
+            else if (!p.rect_ok || !p.monitor_ok) listed[i].mode = GUARD_DISPLAY_UNKNOWN;
+            else listed[i].mode = guard_classify_window_rect(&p.rect, &p.monitor_rect, p.zoomed,
+                                                             p.rect_ok, p.monitor_ok);
+        }
+        if (listed[i].mode == GUARD_DISPLAY_UNKNOWN) listed[i].unknown = true;
+    }
+
+    ZeroMemory(&scan, sizeof(scan));
+    scan.ptr_ctx = ptr_ctx;
+    scan.entries = entries;
+    scan.entry_count = n;
+    scan.has_closed = has_closed;
+    StringCchCopyW(scan.closed_exe, ARRAYSIZE(scan.closed_exe), closed_exe);
+    guard_plat_enum_probes(guard_scope_scan_cb, &scan);
+
+    /* 1) 名单窗口所在显示器信息不可用：不猜测归属。 */
+    for (int i = 0; i < n; i++) {
+        if (listed[i].unknown) {
+            next_kind = GUARD_SCOPE_UNCERTAIN;
+            next_src = listed[i].hwnd;
+            break;
+        }
+    }
+
+    /* 2) 原窗口已关闭：只有确实存在同应用全屏窗口证据时才提示核对全屏。
+          U4：普通窗口关闭、现场没有全屏窗口时属于正常关窗，不得误报“请核对全屏窗口”。 */
+    if (next_kind == GUARD_SCOPE_NONE && has_closed) {
+        int closed_matches = 0;
+        int closed_fullscreen = 0;
+        HWND only = NULL;
+        HWND full_cand = NULL;
+        for (int i = 0; i < scan.count; i++) {
+            if (scan.items[i].exe[0] != L'\0' && _wcsicmp(scan.items[i].exe, closed_exe) == 0 &&
+                scan.items[i].hwnd != closed_hwnd) {
+                closed_matches++;
+                if (only == NULL) only = scan.items[i].hwnd;
+                if (scan.items[i].mode == GUARD_DISPLAY_FULLSCREEN) {
+                    closed_fullscreen++;
+                    if (full_cand == NULL) full_cand = scan.items[i].hwnd;
+                }
+            }
+        }
+        next_src = closed_hwnd;
+        if (closed_fullscreen > 0 || (scan.overflow && closed_matches > 0)) {
+            if (closed_fullscreen == 1 && closed_matches == 1 && !scan.overflow) {
+                next_kind = GUARD_SCOPE_ORIGINAL_CLOSED;
+                next_cand = full_cand != NULL ? full_cand : only;
+            }
+            else {
+                next_kind = GUARD_SCOPE_UNCERTAIN;
+                next_cand = full_cand != NULL ? full_cand : only;
+            }
+        }
+        /* 无全屏证据：保持 GUARD_SCOPE_NONE，由正常名单汇总/关窗计数表达结果。 */
+    }
+
+    /* 3) 名单中的原窗口仍在，但另一个同应用窗口全屏显示内容。 */
+    if (next_kind == GUARD_SCOPE_NONE) {
+        int full_count = 0;
+        int full_idx = -1;
+        for (int i = 0; i < scan.count; i++) {
+            if (scan.items[i].mode != GUARD_DISPLAY_FULLSCREEN) continue;
+            if (guard_scope_count_same_exe(entries, n, scan.items[i].exe) <= 0) continue;
+            full_count++;
+            if (full_idx < 0) full_idx = i;
+        }
+        if (full_count == 1) {
+            const struct guard_scope_item* c = &scan.items[full_idx];
+            int same_exe_listed = 0;
+            HWND only_listed = NULL;
+            int same_title = 0;
+            for (int i = 0; i < n; i++) {
+                if (_wcsicmp(listed[i].exe, c->exe) == 0) {
+                    same_exe_listed++;
+                    if (only_listed == NULL) only_listed = listed[i].hwnd;
+                    if (c->title[0] != L'\0' && wcscmp(listed[i].title, c->title) == 0) same_title++;
+                }
+            }
+            for (int i = 0; i < scan.count; i++) {
+                if (scan.items[i].mode == GUARD_DISPLAY_FULLSCREEN &&
+                    _wcsicmp(scan.items[i].exe, c->exe) == 0 &&
+                    c->title[0] != L'\0' && wcscmp(scan.items[i].title, c->title) == 0) same_title++;
+            }
+            if (same_exe_listed == 1 && !scan.overflow && same_title < 3) {
+                next_kind = GUARD_SCOPE_UNJOINED_FULLSCREEN;
+                next_cand = c->hwnd;
+                next_src = only_listed;
+            }
+            else {
+                next_kind = GUARD_SCOPE_UNCERTAIN;
+                next_cand = c->hwnd;
+                next_src = only_listed;
+            }
+        }
+        else if (full_count > 1 || (full_count > 0 && scan.overflow)) {
+            next_kind = GUARD_SCOPE_UNCERTAIN;
+            next_cand = scan.items[full_idx].hwnd;
+            next_src = NULL;
+        }
+    }
+
+    {
+        bool became_inactive = false;
+        bool new_event = false;
+        int event_kind = GUARD_SCOPE_NONE;
+        DWORD event_id = 0;
+        int old_kind = GUARD_SCOPE_NONE;
+
+        EnterCriticalSection(&ptr_ctx->guard.lock);
+        old_kind = ptr_ctx->guard.scope.kind;
+        if (next_kind == GUARD_SCOPE_NONE) {
+            if (ptr_ctx->guard.scope.active || old_kind != GUARD_SCOPE_NONE) {
+                ptr_ctx->guard.scope.kind = GUARD_SCOPE_NONE;
+                ptr_ctx->guard.scope.active = false;
+                ptr_ctx->guard.scope.candidate_hwnd = NULL;
+                ptr_ctx->guard.scope.source_hwnd = NULL;
+                became_inactive = true;
+            }
+        }
+        else {
+            bool same = ptr_ctx->guard.scope.active &&
+                        ptr_ctx->guard.scope.kind == next_kind &&
+                        ptr_ctx->guard.scope.candidate_hwnd == next_cand &&
+                        ptr_ctx->guard.scope.source_hwnd == next_src;
+            if (!same) {
+                ptr_ctx->guard.scope.kind = next_kind;
+                ptr_ctx->guard.scope.active = true;
+                ptr_ctx->guard.scope.candidate_hwnd = next_cand;
+                ptr_ctx->guard.scope.source_hwnd = next_src;
+                ptr_ctx->guard.scope.event_id++;
+                ptr_ctx->guard.scope.closed_tick = 0;
+                new_event = true;
+            }
+            event_kind = ptr_ctx->guard.scope.kind;
+            event_id = ptr_ctx->guard.scope.event_id;
+        }
+        LeaveCriticalSection(&ptr_ctx->guard.lock);
+
+        if (new_event) {
+            struct guard_status_snapshot st;
+            wchar_t text[320];
+            const char* code = event_kind == GUARD_SCOPE_UNJOINED_FULLSCREEN ? "unjoined_fullscreen"
+                             : event_kind == GUARD_SCOPE_ORIGINAL_CLOSED ? "original_closed"
+                             : "unconfirmed";
+            ZeroMemory(&st, sizeof(st));
+            guard_get_status(ptr_ctx, &st);
+            guard_scope_format_text(event_kind, st.ok, text, ARRAYSIZE(text));
+            tel_event(TEL_LVL_WARN, "guard.scope", "", code, (long)event_kind, (long)event_id, (long)st.ok);
+            notify_balloon_async_force(ptr_ctx, L"JiYuBlind - 全屏范围提醒", text, NIIF_WARNING);
+            notify_refresh_status_async(ptr_ctx);
+        }
+        else if (became_inactive) {
+            tel_event(TEL_LVL_INFO, "guard.scope", "", "resolved", (long)old_kind, 0, 0);
+            notify_refresh_status_async(ptr_ctx);
+        }
+    }
+}
+
 void guard_tick(struct context* ptr_ctx) {
     struct guard_entry snapshot[GUARD_MAX_ENTRIES];
     int n = 0;
@@ -762,7 +1209,16 @@ void guard_tick(struct context* ptr_ctx) {
             }
             LeaveCriticalSection(&ptr_ctx->guard.lock);
             lost_count++;
-            if (closed) lost_closed = true;
+            if (closed) {
+                lost_closed = true;
+                EnterCriticalSection(&ptr_ctx->guard.lock);
+                ptr_ctx->guard.scope.has_closed = true;
+                ptr_ctx->guard.scope.closed_hwnd = target;
+                StringCchCopyW(ptr_ctx->guard.scope.closed_exe,
+                               ARRAYSIZE(ptr_ctx->guard.scope.closed_exe), snapshot[i].exe);
+                ptr_ctx->guard.scope.closed_tick = now;
+                LeaveCriticalSection(&ptr_ctx->guard.lock);
+            }
             if (unsafe) lost_unsafe = true;
             tel_event(TEL_LVL_WARN, "guard.target_closed", "",
                       unsafe ? "target window unavailable" : "target window closed",
@@ -782,6 +1238,9 @@ void guard_tick(struct context* ptr_ctx) {
     }
     LeaveCriticalSection(&ptr_ctx->guard.lock);
 
+    /* 每拍核对全屏范围；同一异常持续期间由事件编号保证只提醒一次。 */
+    guard_scope_evaluate(ptr_ctx);
+
     if (lost_count > 0) {
         bool still_armed;
         int remain = 0;
@@ -791,32 +1250,34 @@ void guard_tick(struct context* ptr_ctx) {
         remain = ptr_ctx->guard.count;
         LeaveCriticalSection(&ptr_ctx->guard.lock);
         if (still_armed) {
-            if (lost_closed) {
-                StringCchPrintfW(balloon, ARRAYSIZE(balloon),
-                    L"目标窗口已关闭，已停止对该窗口的保护；其余 %d 个窗口继续保护。", remain);
-            }
-            else if (lost_unsafe) {
+            /* 有剩余目标时：关闭事件由全屏范围状态合并提示一次；这里只处理不可保护的移除。 */
+            if (!lost_closed) {
                 StringCchPrintfW(balloon, ARRAYSIZE(balloon),
                     L"目标窗口已不可保护，已移除该窗口；其余 %d 个窗口继续保护。", remain);
+                notify_balloon_async(ptr_ctx, L"JiYuBlind - 已移除窗口", balloon, NIIF_WARNING);
             }
-            else {
-                StringCchCopyW(balloon, ARRAYSIZE(balloon), L"部分目标窗口已不可用，已移除。");
-            }
-        }
-        else if (lost_closed) {
-            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已关闭，保护已自动停止。");
-        }
-        else if (lost_unsafe) {
-            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可保护，保护已自动停止。");
+            notify_refresh_status_async(ptr_ctx);
+            safety_update_power(ptr_ctx);
         }
         else {
-            StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可用，保护已自动停止。");
+            if (lost_closed) {
+                /* U4：最后一个目标意外消失，明确“已无保护窗口”，与用户主动停止区分。 */
+                g_last_target_gone = true;
+                g_last_gone_event_id++;
+                StringCchCopyW(balloon, ARRAYSIZE(balloon),
+                    L"已无保护窗口：最后一个目标窗口已关闭，保护已自动停止。可刷新列表后重新选择窗口应用。");
+            }
+            else if (lost_unsafe) {
+                StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可保护，保护已自动停止。");
+            }
+            else {
+                StringCchCopyW(balloon, ARRAYSIZE(balloon), L"目标窗口已不可用，保护已自动停止。");
+            }
+            notify_balloon_async(ptr_ctx, L"JiYuBlind - 保护已停止", balloon, NIIF_WARNING);
+            notify_refresh_status_async(ptr_ctx);
+            safety_update_power(ptr_ctx);
+            return;
         }
-        notify_balloon_async(ptr_ctx, still_armed ? L"JiYuBlind - 已移除窗口" : L"JiYuBlind - 保护已停止",
-                             balloon, NIIF_WARNING);
-        notify_refresh_status_async(ptr_ctx);
-        safety_update_power(ptr_ctx);
-        if (!still_armed) return;
     }
 
     if ((DWORD)(now - guard_last_summary) >= 60000) {
@@ -998,6 +1459,9 @@ void guard_shutdown(struct context* ptr_ctx) {
     int release_n = 0;
     if (ptr_ctx == NULL) return;
 
+    g_last_target_gone = false;
+    g_degraded_balloon_alerted = false;
+
     if (ptr_ctx->guard.timer != 0) {
         KillTimer(NULL, GUARD_TIMER_ID);
         ptr_ctx->guard.timer = 0;
@@ -1043,7 +1507,9 @@ void guard_shutdown(struct context* ptr_ctx) {
             }
         }
         ptr_ctx->guard.armed = false;
+        ptr_ctx->guard.generation++;
         ptr_ctx->guard.count = 0;
+        guard_scope_clear_locked(&ptr_ctx->guard);
         ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
         ZeroMemory(ptr_ctx->guard.pids, sizeof(ptr_ctx->guard.pids));
         LeaveCriticalSection(&ptr_ctx->guard.lock);
@@ -1059,7 +1525,9 @@ void guard_shutdown(struct context* ptr_ctx) {
     else {
         EnterCriticalSection(&ptr_ctx->guard.lock);
         ptr_ctx->guard.armed = false;
+        ptr_ctx->guard.generation++;
         ptr_ctx->guard.count = 0;
+        guard_scope_clear_locked(&ptr_ctx->guard);
         ZeroMemory(ptr_ctx->guard.entries, sizeof(ptr_ctx->guard.entries));
         LeaveCriticalSection(&ptr_ctx->guard.lock);
     }

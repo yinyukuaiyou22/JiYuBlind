@@ -51,6 +51,9 @@
     <ClCompile Include="guard.c">
       <Filter>源文件</Filter>
     </ClCompile>
+    <ClCompile Include="guard_scope_plat.c">
+      <Filter>源文件</Filter>
+    </ClCompile>
     <ClCompile Include="inject_dll.c">
       <Filter>源文件</Filter>
     </ClCompile>

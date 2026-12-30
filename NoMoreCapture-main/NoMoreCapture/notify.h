@@ -11,6 +11,9 @@ void notify_shutdown(void);
 
 void notify_balloon_async(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags);
 void notify_balloon_now(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags);
+/* 全屏范围等已按事件去重的提示：每次新事件必须弹出，不受通用“同文案 60 秒”去重限制。
+   同一异常持续期间由调用方（guard 的 event_id）保证不会重复调用。 */
+void notify_balloon_async_force(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags);
 void notify_refresh_status_async(struct context* ctx);
 void notify_refresh_status(struct context* ctx);
 
@@ -58,6 +61,11 @@ struct notify_view {
     bool stop_pending;
     bool stop_failed;
     wchar_t stop_detail[200];
+    /* 全屏范围状态（与操作结果分开；仅在有依据或需要核对时非零） */
+    int scope_kind;
+    HWND scope_candidate;
+    HWND scope_source;
+    DWORD scope_event_id;
 };
 
 void notify_get_view(struct context* ctx, HWND selected_hwnd, struct notify_view* out);

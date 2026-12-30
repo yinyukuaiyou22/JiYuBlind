@@ -5,7 +5,9 @@
 
 struct context;
 
-bool safety_acquire_single_instance(struct context* ctx);
+bool safety_acquire_single_instance(struct context* ctx, bool background_mode);
+/* 传给 safety_show_panel_message() 广播的 lParam：后台/非交互重复启动时只通知，不唤起面板、不抢前台 */
+#define SAFETY_SHOW_PANEL_SILENT 1
 void safety_init(struct context* ctx);
 void safety_shutdown(struct context* ctx);
 bool safety_autostart_apply(struct context* ctx, bool enable);

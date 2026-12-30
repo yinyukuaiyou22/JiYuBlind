@@ -46,6 +46,8 @@ static bool g_mutex_exists = false;
 static int g_mutex_creates = 0;
 static int g_broadcast_count = 0;
 static UINT g_broadcast_msg = 0;
+static WPARAM g_broadcast_wparam = 0;
+static LPARAM g_broadcast_lparam = 0;
 
 static bool g_reg_open_fail = false;
 static bool g_run_exists = false;
@@ -65,6 +67,13 @@ static int g_tel_events = 0;
 static int g_guard_force_calls = 0;
 static int g_guard_kick_calls = 0;
 
+/* U1 模拟时钟：每次等待推进 g_wait_step 毫秒，可在第 N 拍停止/解除武装。 */
+static int g_wait_calls = 0;
+static int g_wait_stop_after = 0;
+static int g_disarm_at_wait = 0;
+static DWORD g_wait_step = 60000;
+static struct context* g_watch_ctx = NULL;
+
 struct guard_status_snapshot g_status;
 
 // ---- test doubles --------------------------------------------------------
@@ -79,10 +88,11 @@ HANDLE WINAPI test_CreateMutexW(LPSECURITY_ATTRIBUTES sa, BOOL initial, LPCWSTR 
 }
 
 BOOL WINAPI test_PostMessageW(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    (void)wp; (void)lp;
     if (hwnd == HWND_BROADCAST) {
         g_broadcast_count++;
         g_broadcast_msg = msg;
+        g_broadcast_wparam = wp;
+        g_broadcast_lparam = lp;
         return TRUE;
     }
     return TRUE;
@@ -144,7 +154,16 @@ DWORD WINAPI test_GetTickCount(void) {
 }
 DWORD WINAPI test_WaitForSingleObject(HANDLE h, DWORD ms) {
     (void)h; (void)ms;
-    InterlockedExchangeAdd(&g_fake_tick, 60000);
+    g_wait_calls++;
+    InterlockedExchangeAdd(&g_fake_tick, (LONG)g_wait_step);
+    if (g_watch_ctx != NULL && g_disarm_at_wait > 0 && g_wait_calls == g_disarm_at_wait) {
+        /* 模拟用户在该拍主动停止全部保护。 */
+        g_watch_ctx->guard.armed = false;
+    }
+    if (g_wait_stop_after > 0 && g_wait_calls >= g_wait_stop_after && g_watch_ctx != NULL) {
+        InterlockedExchange(&g_watch_ctx->safety.stop, 1);
+        return WAIT_OBJECT_0;
+    }
     return WAIT_TIMEOUT;
 }
 
@@ -164,13 +183,10 @@ void guard_get_status(struct context* ctx, struct guard_status_snapshot* out) {
     if (out) *out = g_status;
 }
 void notify_balloon_async(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
-    (void)title; (void)flags;
+    (void)ctx; (void)title; (void)flags;
     g_balloon_count++;
     if (text) StringCchCopyW(g_balloon_text, ARRAYSIZE(g_balloon_text), text);
     else g_balloon_text[0] = 0;
-    if (ctx != NULL) {
-        InterlockedExchange(&ctx->safety.stop, 1); // stop the watchdog after one balloon
-    }
 }
 void notify_refresh_status_async(struct context* ctx) { (void)ctx; }
 void tel_wake_writer(void) {}
@@ -185,6 +201,8 @@ static void reset_state(void) {
     g_mutex_creates = 0;
     g_broadcast_count = 0;
     g_broadcast_msg = 0;
+    g_broadcast_wparam = 0;
+    g_broadcast_lparam = 0;
     g_reg_open_fail = false;
     g_run_exists = false;
     g_run_value[0] = 0;
@@ -198,6 +216,11 @@ static void reset_state(void) {
     g_tel_events = 0;
     g_guard_force_calls = 0;
     g_guard_kick_calls = 0;
+    g_wait_calls = 0;
+    g_wait_stop_after = 0;
+    g_disarm_at_wait = 0;
+    g_wait_step = 60000;
+    g_watch_ctx = NULL;
     ZeroMemory(&g_status, sizeof(g_status));
     InterlockedExchange(&g_fake_tick, 0);
 }
@@ -210,21 +233,25 @@ int main(int argc, char** argv) {
 
     // ---- single instance ----
     reset_state();
-    CHECK(safety_acquire_single_instance(&ctx) == true, "first instance acquires mutex");
+    CHECK(safety_acquire_single_instance(&ctx, false) == true, "first instance acquires mutex");
     CHECK(ctx.safety.single_mutex != NULL, "single mutex handle stored");
     CHECK(g_broadcast_count == 0, "first instance does not broadcast");
     g_mutex_exists = true;
-    CHECK(safety_acquire_single_instance(&ctx) == false, "second instance rejected");
+    CHECK(safety_acquire_single_instance(&ctx, false) == false, "second instance rejected");
     CHECK(g_broadcast_count == 1, "second instance broadcasts show-panel message");
     CHECK(g_broadcast_msg == safety_show_panel_message(), "broadcast uses registered message");
+    CHECK(g_broadcast_lparam == 0, "interactive duplicate instance allows panel to be shown");
+    CHECK(safety_acquire_single_instance(&ctx, true) == false, "background second instance rejected");
+    CHECK(g_broadcast_count == 2 && g_broadcast_lparam == SAFETY_SHOW_PANEL_SILENT,
+          "background duplicate instance broadcasts silent message without popup");
     if (ctx.safety.single_mutex) CloseHandle(ctx.safety.single_mutex);
 
     // ---- autostart registry simulation ----
     reset_state();
     ZeroMemory(&ctx, sizeof(ctx));
     CHECK(safety_autostart_apply(&ctx, true) == true, "enable autostart succeeds");
-    CHECK(g_run_exists && wcscmp(g_run_value, L"\"C:\\FakeDir\\JiYuBlind.exe\"") == 0,
-          "autostart value quoted exe path");
+    CHECK(g_run_exists && wcscmp(g_run_value, L"\"C:\\FakeDir\\JiYuBlind.exe\" --background") == 0,
+          "autostart value quoted exe path with --background");
     CHECK(g_reg_set_calls == 1, "first enable writes registry once");
     CHECK(safety_autostart_apply(&ctx, true) == true, "repeat enable succeeds");
     CHECK(g_reg_set_calls == 1, "matching autostart does not rewrite registry");
@@ -250,17 +277,85 @@ int main(int argc, char** argv) {
     g_msgbox_result = IDYES;
     CHECK(safety_confirm_exit(&ctx, NULL) == true, "IDYES confirms exit");
 
-    // ---- watchdog text must not direct users to the disabled Apply button ----
+    // ---- U1: never-selected startup over simulated 13 minutes: zero reminders ----
     reset_state();
     ZeroMemory(&ctx, sizeof(ctx));
     InitializeCriticalSection(&ctx.guard.lock);
+    g_watch_ctx = &ctx;
+    g_wait_stop_after = 13; /* 13 x 60s = 13 分钟，覆盖 60s 首检与 10 分钟周期 */
+    ctx.guard.armed = false;
     safety_watchdog_proc(&ctx);
+    CHECK(g_wait_calls == 13, "U1 simulated clock covered 13 watchdog cycles");
+    CHECK(g_balloon_count == 0, "U1 no-selection startup: zero balloons across 13 minutes");
     DeleteCriticalSection(&ctx.guard.lock);
-    CHECK(g_balloon_count == 1, "watchdog emits one unarmed reminder");
-    CHECK(wcsstr(g_balloon_text, L"还未开启防录屏保护") != NULL,
-          "watchdog prompts user to enable protection");
-    CHECK(wcsstr(g_balloon_text, L"选择一个窗口") != NULL && wcsstr(g_balloon_text, L"应用") != NULL,
-          "watchdog instructs selecting one window and applying");
+
+    // ---- U1: active stop after arming, then later cycles: zero reminders ----
+    reset_state();
+    ZeroMemory(&ctx, sizeof(ctx));
+    InitializeCriticalSection(&ctx.guard.lock);
+    g_watch_ctx = &ctx;
+    g_wait_stop_after = 13;
+    g_disarm_at_wait = 2; /* t=120s 用户主动停止 */
+    ctx.guard.armed = true;
+    ctx.guard.last_tick = 1;
+    safety_watchdog_proc(&ctx);
+    CHECK(g_balloon_count == 0, "U1 after active stop: zero reminders in later cycles");
+    DeleteCriticalSection(&ctx.guard.lock);
+    g_watch_ctx = NULL;
+
+    // ---- U5: resume/unlock only rechecks; no premature success balloon ----
+    reset_state();
+    ZeroMemory(&ctx, sizeof(ctx));
+    ctx.guard.armed = true;
+    safety_on_power(&ctx, PBT_APMRESUMEAUTOMATIC);
+    CHECK(g_guard_force_calls == 1 && g_balloon_count == 0,
+          "U5 power resume forces reapply without balloon before result");
+    safety_on_session(&ctx, WTS_SESSION_UNLOCK);
+    CHECK(g_guard_force_calls == 2 && g_balloon_count == 0,
+          "U5 session unlock forces reapply without premature success balloon");
+    ctx.guard.armed = false;
+    safety_on_power(&ctx, PBT_APMRESUMESUSPEND);
+    CHECK(g_guard_force_calls == 2, "U5 resume while unarmed does not reapply");
+
+    // ---- U5: exit confirmation distinguishes applied / pending / failed ----
+    reset_state();
+    ctx.guard.armed = true;
+    g_msgbox_result = IDNO;
+
+    ZeroMemory(&g_status, sizeof(g_status));
+    g_status.active = 1; g_status.pending = 1;
+    safety_confirm_exit(&ctx, NULL);
+    CHECK(g_msgbox_count == 1 &&
+          (wcsstr(g_msgbox_text, L"处理中") != NULL ||
+           wcsstr(g_msgbox_text, L"正在应用保护") != NULL) &&
+          wcsstr(g_msgbox_text, L"尚未收到成功确认") != NULL &&
+          wcsstr(g_msgbox_text, L"已应用") == NULL,
+          "U5 pending-only exit copy never claims applied success");
+
+    reset_state();
+    ctx.guard.armed = true;
+    g_status.active = 2; g_status.ok = 1; g_status.pending = 1;
+    safety_confirm_exit(&ctx, NULL);
+    CHECK(wcsstr(g_msgbox_text, L"已应用 1") != NULL &&
+          wcsstr(g_msgbox_text, L"另有 1 个正在处理中") != NULL,
+          "U5 mixed applied+pending exit copy separates counts");
+
+    reset_state();
+    ctx.guard.armed = true;
+    g_status.active = 1; g_status.fail = 1; g_status.degraded_err = 8;
+    safety_confirm_exit(&ctx, NULL);
+    CHECK(wcsstr(g_msgbox_text, L"失败") != NULL &&
+          wcsstr(g_msgbox_text, L"错误码 8") != NULL &&
+          wcsstr(g_msgbox_text, L"重试") != NULL,
+          "U5 failed exit copy gives error code and retry next step");
+
+    reset_state();
+    ctx.guard.armed = true;
+    g_status.active = 2; g_status.ok = 1; g_status.fail = 1;
+    safety_confirm_exit(&ctx, NULL);
+    CHECK(wcsstr(g_msgbox_text, L"已应用 1") != NULL &&
+          wcsstr(g_msgbox_text, L"失败 1") != NULL,
+          "U5 applied+failed exit copy keeps both counts");
 
     printf("test_safety: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;

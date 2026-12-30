@@ -41,6 +41,64 @@ void guard_flush(struct context* ptr_ctx, DWORD timeout_ms);/* 等 worker 把当
 void guard_remove_all(struct context* ptr_ctx);             /* 撤销所有保护（退出/取消应用） */
 void guard_force_reapply(struct context* ptr_ctx);          /* 唤醒/锁屏/显示变化后强制重发 */
 
+/* 窗口显示模式与保护/操作结果分开描述。
+   全屏判定基于窗口所在显示器的物理像素矩形（副屏在左时坐标为负同样适用），
+   最大化（IsZoomed）不会被当成全屏，无法读取显示器信息时为 UNKNOWN。 */
+enum guard_display_mode {
+    GUARD_DISPLAY_UNKNOWN = 0,
+    GUARD_DISPLAY_NORMAL = 1,
+    GUARD_DISPLAY_MAXIMIZED = 2,
+    GUARD_DISPLAY_FULLSCREEN = 3
+};
+
+/* 全屏范围异常（同一异常按事件 id 只提醒一次，解除后重现才产生新事件） */
+enum guard_scope_kind {
+    GUARD_SCOPE_NONE = 0,
+    GUARD_SCOPE_UNJOINED_FULLSCREEN = 1, /* 原窗仍在，另窗显示全屏内容但未加入名单 */
+    GUARD_SCOPE_ORIGINAL_CLOSED = 2,     /* 名单窗口已关闭，需要核对当前全屏窗口 */
+    GUARD_SCOPE_UNCERTAIN = 3,           /* 同名/多候选/显示器信息不可得，交给用户核对 */
+    GUARD_SCOPE_NO_WINDOWS = 4           /* 最后一个名单窗口意外消失，已无保护窗口（区别于用户主动停止） */
+};
+
+struct guard_scope_snapshot {
+    int kind;
+    HWND candidate_hwnd;
+    HWND source_hwnd;
+    DWORD event_id;
+};
+
+/* 平台探测边界：生产实现位于 guard_scope_plat.c；test_guard.c 提供可控替身。 */
+struct guard_window_probe {
+    HWND hwnd;
+    DWORD pid;
+    wchar_t exe[MAX_PATH];
+    wchar_t title[256];
+    wchar_t cls[64];
+    RECT rect;
+    RECT monitor_rect;
+    RECT work_rect;
+    wchar_t monitor_dev[64];
+    UINT dpi;
+    bool valid;      /* 可见、非最小化、非工具窗口、未被 DWM 隐藏 */
+    bool visible;
+    bool iconic;
+    bool tool;
+    bool cloaked;
+    bool zoomed;
+    bool rect_ok;
+    bool monitor_ok;
+};
+typedef bool (*guard_probe_cb)(const struct guard_window_probe* probe, void* user);
+bool guard_plat_probe_window(HWND hwnd, struct guard_window_probe* out);
+void guard_plat_enum_probes(guard_probe_cb cb, void* user);
+
+int guard_classify_window_rect(const RECT* win, const RECT* monitor,
+                               bool zoomed, bool rect_ok, bool monitor_ok);
+int guard_window_display_mode(HWND hwnd);
+void guard_get_scope_status(struct context* ptr_ctx, struct guard_scope_snapshot* out);
+void guard_scope_clear(struct context* ptr_ctx);
+void guard_scope_format_text(int kind, int ok_count, wchar_t* out, size_t cap);
+
 /* 状态查询（供托盘/看门狗/日志使用） */
 struct guard_status_snapshot {
     int active;

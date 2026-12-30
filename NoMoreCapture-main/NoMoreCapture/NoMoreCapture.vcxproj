@@ -161,6 +161,7 @@
     <ClCompile Include="decoy.c" />
     <ClCompile Include="diag.c" />
     <ClCompile Include="guard.c" />
+    <ClCompile Include="guard_scope_plat.c" />
     <ClCompile Include="init.c" />
     <ClCompile Include="inject_dll.c" />
     <ClCompile Include="main.c" />

@@ -31,12 +31,15 @@ typedef struct JYB_ARGS {
 } JYB_ARGS;
 
 /* 守护节奏：
-   - 平时 2s 扫一遍（约 0.2% 单核，抓屏类工具里可以忽略）
+   - 平时 100ms 扫一遍已登记的目标（不是枚举所有窗口，只有 1~几个目标，开销极小）
    - 目标进程里自己装一个 WinEvent 钩子，窗口一 show/create 就立刻补一次（延迟 < 100ms）
-   之前是纯 200ms 轮询，实测目标进程要吃掉 1.7% 单核，对"高性能"这条要求不合格 */
-#define JYB_SWEEP_MS     1000
-#define JYB_MIN_GAP_MS    150
+   - 防绕过：把纯等待周期收紧到 100ms，外部或进程内代码把亲和性改回 WDA_NONE 后尽快补上，
+     缩短“被关掉保护到重新生效”的窗口期。 */
+#define JYB_SWEEP_MS       100
+#define JYB_MIN_GAP_MS      50
 #define JYB_MAX_TARGETS   128
+/* SetWindowDisplayAffinity 返回成功但读回不一致时使用的内部失败码 */
+#define JYB_ERR_VERIFY_FAIL 0xE0000005u
 
 static volatile LONG g_want_affinity = 0;   // 0 = 守护停止
 static volatile LONG g_guard_started = 0;
@@ -112,11 +115,93 @@ static void jyb_tel_flush_sweep(void) {
     jyb_tel(JYB_TEL_SET_FAIL, (DWORD)last_err, (DWORD)fail, (DWORD)ok);
 }
 
+static bool jyb_verify_affinity(HWND hwnd, DWORD aff) {
+    DWORD cur = 0;
+    return GetWindowDisplayAffinity(hwnd, &cur) && cur == aff;
+}
+
+/* 调用设置并读回核对：SetWindowDisplayAffinity 返回 TRUE 也不代表一定生效，
+   只有 GetWindowDisplayAffinity 读回期望值才算成功。 */
+static bool jyb_try_set_affinity(HWND hwnd, DWORD aff, DWORD* out_err) {
+    if (!SetWindowDisplayAffinity(hwnd, aff)) {
+        if (out_err) *out_err = GetLastError();
+        return false;
+    }
+    if (!jyb_verify_affinity(hwnd, aff)) {
+        if (out_err) *out_err = JYB_ERR_VERIFY_FAIL;
+        return false;
+    }
+    if (out_err) *out_err = 0;
+    return true;
+}
+
+/* 错误 8（ERROR_NOT_ENOUGH_MEMORY）兜底：UpdateLayeredWindow 型逐像素分层窗口
+   没有 DWM 重定向位图，SetWindowDisplayAffinity 会直接失败。短暂摘掉
+   WS_EX_LAYERED 设置亲和性，再恢复原样式，并读回确认亲和性仍然保留。
+   只有确实带 WS_EX_LAYERED 且返回错误 8 时才会走到这里。 */
+static bool jyb_try_layered_affinity(HWND hwnd, DWORD aff, DWORD* out_err) {
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    BOOL ok;
+    DWORD err = 0;
+
+    if ((ex & WS_EX_LAYERED) == 0) return false;
+    SetLastError(0);
+    if (!SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED)) {
+        if (out_err) *out_err = GetLastError();
+        return false;
+    }
+    ok = jyb_try_set_affinity(hwnd, aff, &err);
+    if (!ok) {
+        /* 设置失败时也恢复原样式，避免目标窗口外观被一直改掉 */
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+    }
+    else {
+        /* 恢复分层样式后再次读回：确认亲和性没有随样式恢复被清掉 */
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        if (!jyb_verify_affinity(hwnd, aff)) {
+            err = JYB_ERR_VERIFY_FAIL;
+            ok = FALSE;
+        }
+        /* 恢复样式后如果读回失败，再尝试按原样补设一次（只有原样式下能成功才算数） */
+        if (!ok) {
+            DWORD retry_err = 0;
+            if (jyb_try_set_affinity(hwnd, aff, &retry_err)) {
+                err = 0;
+                ok = TRUE;
+            }
+            else if (retry_err != 0) {
+                err = retry_err;
+            }
+        }
+    }
+    if (out_err) *out_err = err;
+    return ok != FALSE;
+}
+
+/* 设置一个窗口的亲和性：先直接设置；错误 8 走分层窗口兜底；仍不行按原逻辑
+   短暂等待后重试一次（新建窗口可能还没有 DWM 表面）。 */
+static bool jyb_set_affinity(HWND hwnd, DWORD aff, DWORD* out_err) {
+    DWORD err = 0;
+
+    if (jyb_try_set_affinity(hwnd, aff, &err)) return true;
+    if (aff != 0 && err == ERROR_NOT_ENOUGH_MEMORY) {
+        if (jyb_try_layered_affinity(hwnd, aff, &err)) return true;
+    }
+    Sleep(50);
+    if (jyb_try_set_affinity(hwnd, aff, &err)) return true;
+    if (aff != 0 && err == ERROR_NOT_ENOUGH_MEMORY) {
+        if (jyb_try_layered_affinity(hwnd, aff, &err)) return true;
+    }
+    if (out_err) *out_err = err;
+    return false;
+}
+
 /* 只把指定的那一个顶层窗口的亲和性对齐到 aff。
    设置保护时只处理可见窗口；撤销（aff == 0）时连隐藏窗口一起恢复。 */
 static void jyb_apply_one(HWND hwnd, DWORD aff) {
     DWORD pid = 0;
     DWORD cur = 0;
+    DWORD err = 0;
     if (hwnd == NULL || !IsWindow(hwnd)) {
         return;
     }
@@ -130,21 +215,12 @@ static void jyb_apply_one(HWND hwnd, DWORD aff) {
     if (GetWindowDisplayAffinity(hwnd, &cur) && cur == aff) {
         return;
     }
-    /* 刚创建出来的窗口可能还没有 DWM 重定向表面，第一次 Set 会以
-       ERROR_NOT_ENOUGH_MEMORY(8) 失败；短暂等一下再试一次就能成功。 */
-    if (!SetWindowDisplayAffinity(hwnd, aff)) {
-        DWORD err;
-        Sleep(50);
-        if (SetWindowDisplayAffinity(hwnd, aff)) {
-            InterlockedIncrement(&g_tel_ok);
-            return;
-        }
-        err = GetLastError();
-        InterlockedIncrement(&g_tel_fail);
-        InterlockedExchange(&g_tel_last_err, (LONG)err);
+    if (jyb_set_affinity(hwnd, aff, &err)) {
+        InterlockedIncrement(&g_tel_ok);
         return;
     }
-    InterlockedIncrement(&g_tel_ok);
+    InterlockedIncrement(&g_tel_fail);
+    InterlockedExchange(&g_tel_last_err, (LONG)err);
 }
 
 static bool jyb_target_present_locked(HWND hwnd) {

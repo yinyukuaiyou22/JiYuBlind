@@ -68,9 +68,13 @@ LRESULT CALLBACK lilith_wndproc(
     WPARAM wparam,
     LPARAM lparam
 ) {
-    /* 第二个实例被拉起时广播过来的消息：弹出已有实例的面板并提示 */
+    /* 第二个实例被拉起时广播过来的消息：交互式重复启动才唤出已有实例的面板；
+       后台/非交互重复启动带 SAFETY_SHOW_PANEL_SILENT，不显示、不抢前台。 */
     if (msg == safety_show_panel_message()) {
         struct context* dup_ctx = (struct context*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+        if (lparam == SAFETY_SHOW_PANEL_SILENT) {
+            return 0;
+        }
         if (dup_ctx != NULL) {
             if (dup_ctx->panel_ctx.panel_hwnd != NULL) {
                 ShowWindow(dup_ctx->panel_ctx.panel_hwnd, SW_SHOW);

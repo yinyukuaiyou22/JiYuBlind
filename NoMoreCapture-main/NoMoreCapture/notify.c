@@ -11,6 +11,7 @@ struct balloon_req {
     wchar_t title[80];
     wchar_t text[320];
     DWORD flags;
+    BOOL force;
 };
 
 static CRITICAL_SECTION g_notify_lock;
@@ -62,6 +63,9 @@ void notify_init(struct context* ctx) {
     g_stop_failed = false;
     g_stop_detail[0] = L'\0';
     g_prev_armed = false;
+    g_balloon_initialized = 0;
+    g_last_balloon_tick = 0;
+    g_last_balloon_text[0] = L'\0';
     if (!g_notify_ready) {
         InitializeCriticalSection(&g_notify_lock);
         g_notify_ready = true;
@@ -207,13 +211,6 @@ static void build_guard_failure_detail(const struct guard_status_snapshot* st,
     }
 }
 
-static const wchar_t* operation_relation_text(HWND target, HWND selected) {
-    if (target != NULL && selected != NULL && target == selected)
-        return L"当前所选窗口";
-    if (selected != NULL) return L"列表中的另一窗口";
-    return L"已应用的窗口";
-}
-
 static HWND notify_find_target(struct context* ctx, int mode) {
     int n = guard_target_count(ctx);
     for (int i = 0; i < n; i++) {
@@ -249,6 +246,15 @@ static void notify_compute_view(struct context* ctx, HWND selected, struct notif
     out->state = NOTIFY_VIEW_NOT_STARTED;
     ZeroMemory(&st, sizeof(st));
     ZeroMemory(&ts, sizeof(ts));
+    {
+        struct guard_scope_snapshot sc;
+        ZeroMemory(&sc, sizeof(sc));
+        if (ctx != NULL) guard_get_scope_status(ctx, &sc);
+        out->scope_kind = sc.kind;
+        out->scope_candidate = sc.candidate_hwnd;
+        out->scope_source = sc.source_hwnd;
+        out->scope_event_id = sc.event_id;
+    }
     if (ctx != NULL) guard_get_status(ctx, &st);
     armed = ctx != NULL && guard_is_armed(ctx);
     target = ctx != NULL ? guard_target_hwnd(ctx) : NULL;
@@ -451,96 +457,28 @@ void notify_refresh_status(struct context* ctx) {
 
     struct notify_view view;
     notify_compute_view(ctx, g_selected_hwnd, &view);
+    struct guard_scope_snapshot scope;
+    ZeroMemory(&scope, sizeof(scope));
+    if (ctx != NULL) guard_get_scope_status(ctx, &scope);
 
-    wchar_t guard_line[320];
-    wchar_t secondary[320];
     wchar_t panel_text[1024];
-    wchar_t tip[128];
+    wchar_t tip[160];
     wchar_t update_text[200];
     wchar_t diag_text[200];
     wchar_t notice_text[240];
-    guard_line[0] = L'\0';
-    secondary[0] = L'\0';
 
-    if (view.state == NOTIFY_VIEW_NOT_STARTED) {
-        StringCchCopyW(guard_line, ARRAYSIZE(guard_line), L"当前操作：未开始");
-    }
-    else if (view.state == NOTIFY_VIEW_APPLYING) {
-        HWND op_target = view.pending_hwnd != NULL ? view.pending_hwnd
-                       : (view.attempt_hwnd != NULL ? view.attempt_hwnd : target);
-        StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                         L"当前操作：处理中（正在应用：%ls…）",
-                         operation_relation_text(op_target, g_selected_hwnd));
-    }
-    else if (view.state == NOTIFY_VIEW_PROTECTED) {
-        if (view.ok_count > 1) {
-            StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                             L"当前操作：成功（正在保护 %d 个窗口）",
-                             view.ok_count);
-        }
-        else {
-            StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                             L"当前操作：成功（正在保护：%ls）",
-                             operation_relation_text(view.effective_hwnd, g_selected_hwnd));
-        }
-    }
-    else if (view.state == NOTIFY_VIEW_FAILED) {
-        StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                         L"当前操作：失败（%ls）", view.failure_detail);
-        if (view.has_effective) {
-            if (view.ok_count > 1) {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护 %d 个窗口",
-                                 view.ok_count);
-            }
-            else {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护%ls",
-                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
-            }
-        }
-    }
-    else if (view.state == NOTIFY_VIEW_STOPPING) {
-        StringCchCopyW(guard_line, ARRAYSIZE(guard_line),
-                       L"当前操作：正在停止（停止尚未确认，请稍候重试。）");
-        if (view.has_effective) {
-            if (view.ok_count > 1) {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护 %d 个窗口",
-                                 view.ok_count);
-            }
-            else {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护%ls",
-                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
-            }
-        }
-    }
-    else if (view.state == NOTIFY_VIEW_STOP_FAILED) {
-        StringCchPrintfW(guard_line, ARRAYSIZE(guard_line),
-                         L"当前操作：停止失败（%ls）", view.stop_detail);
-        if (view.has_effective) {
-            if (view.ok_count > 1) {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护 %d 个窗口",
-                                 view.ok_count);
-            }
-            else {
-                StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                                 L"当前有效保护：正在保护%ls",
-                                 operation_relation_text(view.effective_hwnd, g_selected_hwnd));
-            }
-        }
-    }
-    else {
-        StringCchCopyW(guard_line, ARRAYSIZE(guard_line), L"当前操作：已停止");
-    }
-
-    if (view.state == NOTIFY_VIEW_PROTECTED && view.last_attempt_failed) {
-        StringCchPrintfW(secondary, ARRAYSIZE(secondary),
-                         L"最近尝试：保护%ls失败（%ls）",
-                         operation_relation_text(view.last_failure_hwnd, g_selected_hwnd),
-                         view.failure_detail);
+    /* 面板第一行（IDC_SCOPE_HINT）与第二行（IDC_SUMMARY_HINT）由 control_panel.c
+       独占；本控件只承载次要信息（窗口模式、失败原因、公告/更新/诊断），
+       不再生成“当前操作/当前有效保护”汇总行，也不重复拼接范围提示。 */
+    wchar_t mode_line[64];
+    mode_line[0] = L'\0';
+    if (g_selected_hwnd != NULL && ctx != NULL) {
+        int dm = guard_window_display_mode(g_selected_hwnd);
+        const wchar_t* dm_text = dm == GUARD_DISPLAY_FULLSCREEN ? L"全屏"
+                               : dm == GUARD_DISPLAY_MAXIMIZED ? L"最大化"
+                               : dm == GUARD_DISPLAY_UNKNOWN ? L"全屏待确认"
+                               : L"普通";
+        StringCchPrintfW(mode_line, ARRAYSIZE(mode_line), L"窗口模式：%ls", dm_text);
     }
 
     update_text[0] = L'\0';
@@ -554,21 +492,43 @@ void notify_refresh_status(struct context* ctx) {
         LeaveCriticalSection(&g_notify_lock);
     }
 
-    StringCchCopyW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), guard_line);
-    if (secondary[0] != L'\0') {
-        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
-        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), secondary);
+    /* IDC_PROTECT_STATUS 只放次要信息；主状态/汇总/范围提示分别由面板前两行独占，
+       此处不得再拼接 scope_text 或“当前操作/当前有效保护”，避免同一信息重复显示。 */
+    StringCchCopyW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"");
+    if (mode_line[0] != L'\0') {
+        StringCchCopyW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), mode_line);
+    }
+    /* 失败具体原因：仅当失败属于当前所选窗口，或未选择窗口（全局查看）时展示，
+       避免选中已正常的 A 时把 B 的失败原因错挂到 A。 */
+    if (view.state == NOTIFY_VIEW_FAILED && view.failure_detail[0] != L'\0' &&
+        (view.selected_failed || g_selected_hwnd == NULL)) {
+        if (panel_text[0] != L'\0')
+            StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"失败原因：");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), view.failure_detail);
+    }
+    if (view.state == NOTIFY_VIEW_STOP_FAILED && view.stop_detail[0] != L'\0') {
+        if (panel_text[0] != L'\0')
+            StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"停止失败原因：");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), view.stop_detail);
     }
     if (notice_text[0] != L'\0') {
-        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n公告：");
+        if (panel_text[0] != L'\0')
+            StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"公告：");
         StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), notice_text);
     }
     if (update_text[0] != L'\0') {
-        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n更新：");
+        if (panel_text[0] != L'\0')
+            StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"更新：");
         StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), update_text);
     }
     if (diag_text[0] != L'\0') {
-        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n诊断包：");
+        if (panel_text[0] != L'\0')
+            StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"\n");
+        StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), L"诊断包：");
         StringCchCatW(panel_text, sizeof(panel_text) / sizeof(panel_text[0]), diag_text);
     }
 
@@ -577,42 +537,89 @@ void notify_refresh_status(struct context* ctx) {
         PostMessageW(ctx->panel_ctx.panel_hwnd, WM_JYB_PANEL_UPDATE, 0, 0);
     }
 
-    /* 托盘 tooltip：尽量短，并明确区分当前选择与真实保护结果 */
-    if (view.state == NOTIFY_VIEW_NOT_STARTED) {
-        StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 未开始");
+    /* 托盘 tooltip 必须是全局摘要：只使用 guard 全局计数与全局停止状态，
+       不随 g_selected_hwnd 或 view.state 的选择感知分支变化（选中行只影响
+       面板第一行与详情区）。“已应用”仅来自 guard 确认 ok 的 ok_count。 */
+    int tip_ok = view.ok_count;
+    int tip_pending = view.pending_count;
+    int tip_fail = view.fail_count;
+    wchar_t counts[128];
+    wchar_t seg[64];
+    counts[0] = L'\0';
+    bool any_count = false;
+    if (tip_ok > 0) {
+        StringCchPrintfW(seg, ARRAYSIZE(seg), L"已应用 %d", tip_ok);
+        StringCchCopyW(counts, ARRAYSIZE(counts), seg);
+        any_count = true;
     }
-    else if (view.state == NOTIFY_VIEW_APPLYING) {
-        StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 正在应用保护");
+    if (tip_pending > 0) {
+        if (any_count) StringCchCatW(counts, ARRAYSIZE(counts), L"，");
+        StringCchPrintfW(seg, ARRAYSIZE(seg), L"处理中 %d", tip_pending);
+        StringCchCatW(counts, ARRAYSIZE(counts), seg);
+        any_count = true;
     }
-    else if (view.state == NOTIFY_VIEW_PROTECTED) {
-        if (view.ok_count > 1)
-            StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（%d 个窗口）", view.ok_count);
-        else if (g_selected_hwnd != NULL && view.effective_hwnd == g_selected_hwnd)
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（所选窗口）");
-        else if (g_selected_hwnd != NULL)
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功（另一窗口）");
-        else
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护成功");
+    if (tip_fail > 0) {
+        if (any_count) StringCchCatW(counts, ARRAYSIZE(counts), L"，");
+        StringCchPrintfW(seg, ARRAYSIZE(seg), L"失败 %d", tip_fail);
+        StringCchCatW(counts, ARRAYSIZE(counts), seg);
+        any_count = true;
     }
-    else if (view.state == NOTIFY_VIEW_FAILED) {
-        if (view.has_effective && view.ok_count > 1)
-            StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败（其余 %d 个窗口仍受保护）", view.ok_count);
-        else if (view.has_effective)
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败（另一窗口仍受保护）");
-        else
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 保护失败");
+    /* 同步拒绝（窗口未入名单、st.fail 未计数）也不能在 tooltip 被成功项掩盖。 */
+    if (tip_fail == 0 && view.last_attempt_failed) {
+        if (any_count) StringCchCatW(counts, ARRAYSIZE(counts), L"，");
+        StringCchCatW(counts, ARRAYSIZE(counts), L"失败 1");
+        any_count = true;
     }
-    else if (view.state == NOTIFY_VIEW_STOPPING) {
-        StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 正在停止保护");
+
+    wchar_t base[160];
+    base[0] = L'\0';
+    if (view.stop_failed) {
+        StringCchCopyW(base, ARRAYSIZE(base),
+                       view.has_effective ? L"停止失败，仍在保护，请重试停止"
+                                          : L"停止失败，请重试停止");
     }
-    else if (view.state == NOTIFY_VIEW_STOP_FAILED) {
-        if (view.has_effective)
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 停止失败（仍在保护）");
-        else
-            StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 停止失败");
+    else if (view.stop_pending) {
+        StringCchCopyW(base, ARRAYSIZE(base), L"正在停止保护…");
+    }
+    else if (!armed) {
+        StringCchCopyW(base, ARRAYSIZE(base),
+                       view.state == NOTIFY_VIEW_NOT_STARTED ? L"未开启保护" : L"已停止");
+    }
+    else if (any_count) {
+        StringCchCopyW(base, ARRAYSIZE(base), counts);
+        if (tip_ok == 0 && tip_pending == 0 &&
+            (tip_fail > 0 || view.last_attempt_failed)) {
+            StringCchCatW(base, ARRAYSIZE(base), L"，请重试");
+        }
     }
     else {
-        StringCchCopyW(tip, ARRAYSIZE(tip), L"JiYuBlind - 已停止");
+        StringCchCopyW(base, ARRAYSIZE(base), L"正在应用保护…");
+    }
+
+    /* 范围异常为全局状态，覆盖主摘要；若同时存在失败/处理中计数，追加在后面，
+       保证“已应用 X，失败 Y”不会因范围提示被丢掉。 */
+    const wchar_t* scope_tip = NULL;
+    if (scope.kind == GUARD_SCOPE_NO_WINDOWS) {
+        scope_tip = L"已无保护窗口";
+    }
+    else if (scope.kind == GUARD_SCOPE_UNJOINED_FULLSCREEN) {
+        scope_tip = L"全屏窗口尚未加入";
+    }
+    else if (scope.kind == GUARD_SCOPE_ORIGINAL_CLOSED) {
+        scope_tip = L"原窗口已关闭，请核对全屏窗口";
+    }
+    else if (scope.kind == GUARD_SCOPE_UNCERTAIN) {
+        scope_tip = L"全屏待确认";
+    }
+    if (scope_tip != NULL) {
+        StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - %ls", scope_tip);
+        if (armed && any_count) {
+            StringCchCatW(tip, ARRAYSIZE(tip), L"；");
+            StringCchCatW(tip, ARRAYSIZE(tip), counts);
+        }
+    }
+    else {
+        StringCchPrintfW(tip, ARRAYSIZE(tip), L"JiYuBlind - %ls", base);
     }
 
     g_op_state = view.state == NOTIFY_VIEW_NOT_STARTED ? NOTIFY_OP_NOT_STARTED
@@ -649,11 +656,13 @@ void notify_refresh_status_async(struct context* ctx) {
     PostMessageW(ctx->window_hwnd, WM_JYB_STATUS, 0, 0);
 }
 
-void notify_balloon_now(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
+static void notify_balloon_show(struct context* ctx, const wchar_t* title, const wchar_t* text,
+                                DWORD flags, bool force) {
     if (ctx == NULL || ctx->window_hwnd == NULL || text == NULL || text[0] == L'\0') return;
     DWORD now = GetTickCount();
-    /* 同一内容 60 秒内不重复弹，避免动画/错误风暴刷屏 */
-    if (g_balloon_initialized && g_last_balloon_text[0] != L'\0' &&
+    /* 同一内容 60 秒内不重复弹，避免动画/错误风暴刷屏；
+       已按事件去重的新事件（force）必须绕过，否则解除后 60 秒内重现会被吞掉。 */
+    if (!force && g_balloon_initialized && g_last_balloon_text[0] != L'\0' &&
         wcscmp(g_last_balloon_text, text) == 0 &&
         (DWORD)(now - g_last_balloon_tick) < 60000) {
         return;
@@ -675,7 +684,12 @@ void notify_balloon_now(struct context* ctx, const wchar_t* title, const wchar_t
     g_balloon_initialized = 1;
 }
 
-void notify_balloon_async(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
+void notify_balloon_now(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
+    notify_balloon_show(ctx, title, text, flags, false);
+}
+
+static void notify_balloon_async_common(struct context* ctx, const wchar_t* title, const wchar_t* text,
+                                        DWORD flags, BOOL force) {
     if (ctx == NULL || ctx->window_hwnd == NULL || text == NULL || text[0] == L'\0') return;
     struct balloon_req* req = (struct balloon_req*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(*req));
     if (req == NULL) return;
@@ -683,9 +697,18 @@ void notify_balloon_async(struct context* ctx, const wchar_t* title, const wchar
                    title != NULL ? title : L"JiYuBlind");
     StringCchCopyW(req->text, sizeof(req->text) / sizeof(req->text[0]), text);
     req->flags = flags;
+    req->force = force;
     if (!PostMessageW(ctx->window_hwnd, WM_JYB_NOTIFY, 0, (LPARAM)req)) {
         HeapFree(GetProcessHeap(), 0, req);
     }
+}
+
+void notify_balloon_async(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
+    notify_balloon_async_common(ctx, title, text, flags, FALSE);
+}
+
+void notify_balloon_async_force(struct context* ctx, const wchar_t* title, const wchar_t* text, DWORD flags) {
+    notify_balloon_async_common(ctx, title, text, flags, TRUE);
 }
 
 void notify_handle_message(struct context* ctx, UINT msg, WPARAM wparam, LPARAM lparam) {
@@ -693,7 +716,7 @@ void notify_handle_message(struct context* ctx, UINT msg, WPARAM wparam, LPARAM 
     if (msg == WM_JYB_NOTIFY) {
         struct balloon_req* req = (struct balloon_req*)lparam;
         if (req != NULL) {
-            notify_balloon_now(ctx, req->title, req->text, req->flags);
+            notify_balloon_show(ctx, req->title, req->text, req->flags, req->force != FALSE);
             HeapFree(GetProcessHeap(), 0, req);
         }
     }
