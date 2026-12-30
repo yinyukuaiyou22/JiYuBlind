@@ -250,7 +250,7 @@ static void test_no_update(const wchar_t* root) {
     init_ctx(&ctx);
     set_reply(&g_check_reply, true, 200, TEST_MANIFEST_CURRENT_BODY, TEST_MANIFEST_CURRENT_SIG, 0);
     update_check_and_download(&ctx, true);
-    CHECK(wcscmp(g_update_text, L"当前已是最新版本 v1.2.3") == 0, "same version final text");
+    CHECK(wcscmp(g_update_text, L"当前已是最新版本 v" JYB_VERSION_WSTR) == 0, "same version final text");
     CHECK(g_download_calls == 0 && !file_exists_w(pending), "same version downloads nothing");
 }
 
@@ -265,24 +265,24 @@ static void test_available_update(const wchar_t* root) {
     CHECK(g_check_calls == 1, "check called once");
     CHECK(g_download_calls == 1, "download called once");
     CHECK(text_contains(g_check_url, L"/update/check?channel=friends&arch=") &&
-          text_contains(g_check_url, L"&version=1.2.3") &&
+          text_contains(g_check_url, L"&version=" JYB_VERSION_WSTR) &&
           text_contains(g_check_url, (sizeof(void*) == 8) ? L"arch=x64" : L"arch=x86"),
           "check URL includes channel/arch/version");
     CHECK(text_contains(g_last_headers, L"X-JYB-Update-Key: test-update-key"), "update key header sent");
     CHECK(text_contains(g_download_url, L"/update/download?channel=friends&arch=") &&
-          text_contains(g_download_url, L"&version=1.2.4"),
+          text_contains(g_download_url, L"&version=" TEST_NEXT_VERSION),
           "download URL includes channel/arch/version");
-    CHECK(wcsstr(g_update_text, L"发现新版本 v1.2.4") != NULL, "available update final text");
-    CHECK(g_balloon_count >= 1 && wcsstr(g_balloon_text, L"发现新版本 v1.2.4") != NULL,
+    CHECK(wcsstr(g_update_text, L"发现新版本 v" TEST_NEXT_VERSION) != NULL, "available update final text");
+    CHECK(g_balloon_count >= 1 && wcsstr(g_balloon_text, L"发现新版本 v" TEST_NEXT_VERSION) != NULL,
           "available update balloons final result");
-    CHECK(wcscmp(g_notice_text, L"测试公告 v1.2.4") == 0, "raw UTF-8 notice preserved");
+    CHECK(wcscmp(g_notice_text, L"测试公告 v" TEST_NEXT_VERSION) == 0, "raw UTF-8 notice preserved");
     CHECK(file_exists_w(pending), "pending.ini written");
     wchar_t ver[32] = { 0 }, sha[80] = { 0 }, path[1024] = { 0 };
     GetPrivateProfileStringW(L"update", L"version", L"", ver, 32, pending);
     GetPrivateProfileStringW(L"update", L"sha256", L"", sha, 80, pending);
     GetPrivateProfileStringW(L"update", L"path", L"", path, 1024, pending);
     int sz = GetPrivateProfileIntW(L"update", L"size", -1, pending);
-    CHECK(wcscmp(ver, L"1.2.4") == 0, "pending version");
+    CHECK(wcscmp(ver, TEST_NEXT_VERSION) == 0, "pending version");
     wchar_t expected_sha[80] = { 0 };
     MultiByteToWideChar(CP_UTF8, 0, TEST_EXE_SHA, -1, expected_sha, 80);
     CHECK(_wcsicmp(sha, expected_sha) == 0, "pending sha256");
@@ -298,7 +298,7 @@ static void test_available_update(const wchar_t* root) {
     g_balloon_count = 0;
     update_check_and_download(&ctx, true);
     CHECK(g_download_calls == downloads_before, "already staged version not downloaded again");
-    CHECK(wcsstr(g_update_text, L"发现新版本 v1.2.4") != NULL, "staged final text");
+    CHECK(wcsstr(g_update_text, L"发现新版本 v" TEST_NEXT_VERSION) != NULL, "staged final text");
 }
 
 static void test_rejections(const wchar_t* root) {

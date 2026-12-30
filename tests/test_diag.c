@@ -554,6 +554,9 @@ static DWORD generate_bulk_log(const wchar_t* path, DWORD target_bytes, bool res
                                DWORD* out_lines) {
     DWORD total = 0, lines = 0;
     char line[512];
+    // Keep byte-exact JSONL and whole records, without reopening the file per row.
+    FILE* stream = _wfopen(path, reset ? L"wb" : L"ab");
+    if (!stream) return 0;
     for (DWORD i = 0;; i++) {
         const char* ev = (i == 0) ? "bulk.first" : "bulk.fill";
         int n = snprintf(line, sizeof(line),
@@ -561,12 +564,16 @@ static DWORD generate_bulk_log(const wchar_t* path, DWORD target_bytes, bool res
             "\"os\":\"10.0.0\",\"arch\":\"x64\",\"comp\":\"H\",\"ev\":\"%s\","
             "\"lvl\":2,\"pid\":123,\"img\":\"demo.exe\",\"a\":%lu,\"b\":0,\"c\":0,"
             "\"msg\":\"FAKE_BULK_SECRET_%lu\"}\n", ev, (unsigned long)i, (unsigned long)i);
-        if (n <= 0 || n >= (int)sizeof(line)) return 0;
-        if (!append_line_file(path, line, (DWORD)n, reset && i == 0)) return 0;
+        if (n <= 0 || n >= (int)sizeof(line) ||
+            fwrite(line, 1, (size_t)n, stream) != (size_t)n) {
+            fclose(stream);
+            return 0;
+        }
         total += (DWORD)n;
         lines++;
         if (total >= target_bytes) break;
     }
+    if (fclose(stream) != 0) return 0;
     if (out_lines) *out_lines = lines;
     return total;
 }
@@ -632,6 +639,7 @@ static void test_diag_size_boundaries(const wchar_t* root) {
     struct context ctx; ZeroMemory(&ctx, sizeof(ctx));
     char* body = NULL; DWORD len = 0, count = 0; char now_t[40] = { 0 };
     CHECK(diag_build_body(&ctx, &body, &len, &count, now_t, sizeof(now_t)), "under-512KiB build succeeds");
+    CHECK(body != NULL, "bulk build returns a body");
     if (body) {
         DWORD actual = 0;
         CHECK(len <= kBodyCap, "under-512KiB body within cap");
@@ -657,8 +665,6 @@ static void test_diag_size_boundaries(const wchar_t* root) {
     DWORD lines_over = 0, bytes_over = generate_bulk_log(logfile, 600u * 1024u, true, &lines_over);
     CHECK(bytes_over > kBodyCap && lines_over > 0, "generate above-512KiB log");
     DWORD last_idx = lines_over - 1;
-    char last_pat[64];
-    snprintf(last_pat, sizeof(last_pat), "\"a\":%lu,", (unsigned long)last_idx);
     /* Mark the newest record with a distinct standard event name. */
     DWORD newest_line_len = 0;
     {
@@ -671,9 +677,9 @@ static void test_diag_size_boundaries(const wchar_t* root) {
         newest_line_len = (DWORD)n;
         CHECK(append_line_file(logfile, line, newest_line_len, false), "append newest bulk record");
     }
-    (void)last_pat;
     body = NULL; len = 0; count = 0; now_t[0] = 0;
     CHECK(diag_build_body(&ctx, &body, &len, &count, now_t, sizeof(now_t)), "over-512KiB build succeeds");
+    CHECK(body != NULL, "bulk build returns a body");
     if (body) {
         DWORD actual = 0;
         CHECK(len <= kBodyCap, "over-512KiB body within cap");
@@ -709,6 +715,7 @@ static void test_diag_size_boundaries(const wchar_t* root) {
     CHECK(bytes_new > 0, "append newest rotated log");
     body = NULL; len = 0; count = 0; now_t[0] = 0;
     CHECK(diag_build_body(&ctx, &body, &len, &count, now_t, sizeof(now_t)), "4MiB-boundary build succeeds");
+    CHECK(body != NULL, "bulk build returns a body");
     if (body) {
         DWORD actual = 0;
         CHECK(len <= kBodyCap, "4MiB-boundary body within 512KiB cap");

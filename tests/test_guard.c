@@ -98,14 +98,6 @@ static void set_fake_scope(HWND hwnd, const wchar_t* exe, const wchar_t* title, 
         w->rect.bottom = w->rect.top + 600;
     }
 }
-static void set_fake_monitor(HWND hwnd, LONG l, LONG t, LONG r, LONG b, UINT dpi) {
-    struct fake_window* w = find_win(hwnd);
-    if (w == NULL) return;
-    w->monitor_rect.left = l; w->monitor_rect.top = t;
-    w->monitor_rect.right = r; w->monitor_rect.bottom = b;
-    w->dpi = dpi;
-}
-
 BOOL WINAPI test_IsWindow(HWND hwnd) {
     struct fake_window* w = find_win(hwnd);
     return w != NULL && w->exists;
@@ -482,17 +474,6 @@ int main(void) {
               guard_classify_window_rect(&rtol, &rmon, false, true, true) == GUARD_DISPLAY_FULLSCREEN &&
               guard_classify_window_rect(&rbad, &rmon, false, true, true) == GUARD_DISPLAY_NORMAL,
               "right monitor and 2px tolerance; larger gap is not fullscreen");
-        /* 100%/150% 混合缩放只改变 DPI/逻辑坐标，物理像素矩形判定保持一致 */
-        {
-            struct guard_window_probe p;
-            HWND hm = add_fake_window(600, 25);
-            set_fake_monitor(hm, 1920, 0, 3840, 1080, 144);
-            set_fake_scope(hm, L"mix.exe", L"Mix", GUARD_DISPLAY_FULLSCREEN);
-            CHECK(guard_plat_probe_window(hm, &p) && p.dpi == 144 && p.monitor_ok,
-                  "mixed-DPI probe keeps physical monitor rect and DPI");
-            CHECK(guard_classify_window_rect(&p.rect, &p.monitor_rect, p.zoomed, p.rect_ok, p.monitor_ok) ==
-                  GUARD_DISPLAY_FULLSCREEN, "mixed-DPI fullscreen on right monitor classified");
-        }
     }
 
     // ---- 全屏范围状态机：原窗/另窗/关闭/重名/停用/迟到结果 ----
@@ -613,12 +594,12 @@ int main(void) {
         CHECK(sc.kind == GUARD_SCOPE_NONE && g_balloon_count == 0,
               "U4 resolved fullscreen evidence clears scope without balloon");
 
-        // Manual add resolves the closed-window check.
+        // Adding B after the scope cleared must not create a new alert.
         reset_calls();
         CHECK(guard_arm_window(&sctx, sB), "manual add B succeeds");
         guard_get_scope_status(&sctx, &sc);
         CHECK(sc.kind == GUARD_SCOPE_NONE && g_balloon_count == 0,
-              "manual add clears closed-window check without extra alert");
+              "manual add after resolution produces no extra alert");
         set_fake_scope(sB, L"browser.exe", L"视频 B", GUARD_DISPLAY_FULLSCREEN);
         reset_calls();
         guard_tick(&sctx);

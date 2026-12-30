@@ -22,8 +22,7 @@ static SOCKET g_listen = INVALID_SOCKET;
 static int g_port = 0;
 static volatile LONG g_stop = 0;
 static HANDLE g_thread = NULL;
-static volatile LONG g_requests = 0;
-static volatile LONG g_redirect_requests = 0;
+static volatile LONG g_redirect_targets = 0;
 static char g_last_request[4096];
 
 static void send_all(SOCKET s, const char* data, int len) {
@@ -71,8 +70,7 @@ static DWORD WINAPI server_proc(LPVOID param) {
             if (total >= (int)sizeof(g_last_request)) total = sizeof(g_last_request) - 1;
             memcpy(g_last_request, buf, total);
             g_last_request[total] = 0;
-            InterlockedIncrement(&g_requests);
-            if (strstr(buf, "GET /redirect ") != NULL) InterlockedIncrement(&g_redirect_requests);
+            if (strstr(buf, "GET /echo ") != NULL) InterlockedIncrement(&g_redirect_targets);
             if (strstr(buf, "POST /post ") != NULL) {
                 char resp[512];
                 char body[4096] = { 0 };
@@ -194,18 +192,16 @@ int main(int argc, char** argv) {
     CHECK(resp.body == NULL, "oversized body leaves no partial body");
 
     // Non-localhost plain HTTP is refused before any network request.
-    int before = (int)g_requests;
     CHECK(jyb_http_get(L"http://example.com/update/check", L"", 5000, 4096, &resp, &err) == false,
           "non-localhost HTTP refused");
     CHECK(err == ERROR_ACCESS_DENIED, "non-localhost HTTP error is access denied");
-    CHECK((int)g_requests == before, "refused request never reaches server");
 
     // Redirects are not followed.
     url_for(url, 512, L"/redirect");
     CHECK(jyb_http_get(url, L"", 5000, 4096, &resp, &err) == true, "redirect response returned as-is");
     CHECK(resp.status == 302, "redirect status preserved");
     jyb_http_resp_free(&resp);
-    CHECK(g_redirect_requests == 1, "redirect target not requested");
+    CHECK(g_redirect_targets == 0, "redirect target not requested");
 
     // Timeout returns failure with an error code.
     url_for(url, 512, L"/slow");

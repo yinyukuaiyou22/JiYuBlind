@@ -375,7 +375,13 @@ def build_test(name, arch, outdir, pre):
             raise ToolError("missing tool: rc.exe (required for resource compile)")
         res = os.path.join(outdir, f"test_{name}_{arch}.res")
         rcfile = os.path.join(SRC, spec["resource"])
-        rc, out, err = run_tool(["rc.exe", "/nologo", "/fo", res, rcfile], cwd=SRC, env=env)
+        # The dialog harnesses never consume the embedded release binaries.
+        # Resolve their RCDATA names locally, even in a clean checkout.
+        for bits in (32, 64):
+            with open(os.path.join(objdir, f"payload{bits}.bin"), "wb") as stub:
+                stub.write(b"test only")
+        rc, out, err = run_tool(["rc.exe", "/nologo", "/i", SRC, "/fo", res, rcfile],
+                                cwd=objdir, env=env)
         if rc != 0:
             raise ToolError(f"resource compile failed: {name} ({arch})\n{out[-2000:]}\n{err[-2000:]}")
     args = [
@@ -462,6 +468,9 @@ def classify_result(name, rc, text):
 
 
 def main():
+    # Windows pipes can default to a legacy code page, including on Actions.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("tests", nargs="*", default=list(TESTS.keys()))
     ap.add_argument("--arch", default="x64", choices=["x64", "x86"])

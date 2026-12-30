@@ -30,9 +30,4 @@ jobs:
         run: python tests/verify_isolation.py
       - name: Windows regression
         if: matrix.suite != 'isolation'
-        run: |
-          # Dialog resources reference two build outputs unused by the test doubles.
-          foreach ($bits in 32,64) {
-            New-Item -ItemType File -Path "NoMoreCapture-main/NoMoreCapture/payload$bits.bin" -Value 'test only'
-          }
-          python tests/run_tests.py --arch ${{ matrix.suite }}
+        run: python tests/run_tests.py --arch ${{ matrix.suite }}

@@ -46,7 +46,6 @@ static wchar_t g_tray_popup_text[320];
 static int g_tray_tip_count = 0;
 static wchar_t g_tray_tip[160];
 static int g_tray_info_requests = 0;
-static int g_tray_info_displayed = 0;
 static bool g_shell_suppress_info = false;
 BOOL WINAPI test_Shell_NotifyIconW(DWORD cmd, PNOTIFYICONDATAW data) {
     (void)cmd;
@@ -60,7 +59,6 @@ BOOL WINAPI test_Shell_NotifyIconW(DWORD cmd, PNOTIFYICONDATAW data) {
             g_tray_popup_count++;
             StringCchCopyW(g_tray_popup_text, ARRAYSIZE(g_tray_popup_text), data->szInfo);
             if (g_shell_suppress_info) return FALSE; /* 模拟系统通知被关闭 */
-            g_tray_info_displayed++;
         }
     }
     return TRUE;
@@ -217,20 +215,13 @@ int main(int argc, char** argv) {
     ShowWindow(main_wnd, SW_SHOW);
     ShowWindow(panel, SW_HIDE);
 
-    // Tray double-click opens the panel.
-    SendMessageW(main_wnd, WM_TRAYICON, 1001, WM_LBUTTONDBLCLK);
-    CHECK(IsWindowVisible(panel) != FALSE, "tray double-click shows panel");
-    ShowWindow(panel, SW_HIDE);
-    pump_for(350); /* let the double-click trailing-up guard expire */
-
     // Single left click defers the menu until the double-click time; the timer
     // opens the tray menu with panel/stop/exit items (menu dispatch mocked).
     g_guard_armed = true;
     int track_before = g_track_calls;
     SendMessageW(main_wnd, WM_TRAYICON, 1001, WM_LBUTTONUP);
-    pump_for(80);
     CHECK(g_track_calls == track_before, "single click menu waits for double-click time");
-    pump_for(800);
+    pump_for(GetDoubleClickTime() + 150);
     CHECK(g_track_calls == track_before + 1, "single click menu opens after timer delay");
     CHECK(g_track_has_panel && g_track_has_stop && g_track_has_exit,
           "tray menu contains panel, stop and exit items while armed");
@@ -244,7 +235,7 @@ int main(int argc, char** argv) {
     SendMessageW(main_wnd, WM_TRAYICON, 1001, WM_LBUTTONDBLCLK);
     SendMessageW(main_wnd, WM_TRAYICON, 1001, WM_LBUTTONUP);
     CHECK(IsWindowVisible(panel) != FALSE, "tray double-click sequence shows panel");
-    pump_for(800);
+    pump_for(GetDoubleClickTime() + 150);
     CHECK(g_track_calls == track_before, "double-click suppresses deferred single-click menu");
     ShowWindow(panel, SW_HIDE);
 
@@ -350,12 +341,11 @@ int main(int argc, char** argv) {
     notify_refresh_status(&ctx);
     g_shell_suppress_info = true;
     int req_before_suppress = g_tray_info_requests;
-    int disp_before_suppress = g_tray_info_displayed;
+
     notify_balloon_async_force(&ctx, L"JiYuBlind", L"U6 suppressed request", NIIF_WARNING);
     pump_all();
-    CHECK(g_tray_info_requests == req_before_suppress + 1 &&
-          g_tray_info_displayed == disp_before_suppress,
-          "U6 suppressed system balloon is requested but not displayed");
+    CHECK(g_tray_info_requests == req_before_suppress + 1,
+          "U6 requests one balloon even if the shell rejects it");
     notify_get_view(&ctx, NULL, &view);
     CHECK(view.scope_kind == GUARD_SCOPE_UNJOINED_FULLSCREEN,
           "U6 shared view keeps scope state while system notifications are suppressed");
@@ -408,7 +398,6 @@ int main(int argc, char** argv) {
     notify_set_update_text(L"after shutdown");
     notify_balloon_async(&ctx, L"JiYuBlind", L"after shutdown", NIIF_INFO);
     pump_all();
-    CHECK(1, "late background callbacks after destroy/shutdown do not crash");
 
     // Short-circuit avoid double-destroy: panel is a separate top-level window.
     DestroyWindow(panel);

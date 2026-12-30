@@ -163,13 +163,17 @@ int main(void) {
         if (l != NULL) {
             args.hwnd = (ULONGLONG)(ULONG_PTR)l;
             args.affinity = WDA_EXCLUDEFROMCAPTURE;
-            CHECK(JybMaintain(&args) == 1, "protect layered window succeeds");
+            DWORD result = JybMaintain(&args);
+            if (result != 1) printf("INFO layered apply result=0x%lx\n", (unsigned long)result);
+            CHECK(result == 1, "protect layered window succeeds");
             CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "layered window protected");
             Sleep(200);
             CHECK(affinity_of(l) == WDA_EXCLUDEFROMCAPTURE, "guard keeps layered window protected");
             args.affinity = WDA_NONE;
             CHECK(JybMaintain(&args) == 1, "release layered window succeeds");
-            CHECK(affinity_of(l) == WDA_NONE, "layered window restored");
+            DWORD restored = affinity_of(l);
+            if (restored != WDA_NONE) printf("INFO layered release affinity=0x%lx\n", (unsigned long)restored);
+            CHECK(restored == WDA_NONE, "layered window restored");
             DestroyWindow(l);
         }
     }

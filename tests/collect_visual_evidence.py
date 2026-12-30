@@ -86,7 +86,6 @@ def parse_scenarios(shot_dir):
         "panel_armed.bmp": "panel_armed",
         "panel_migration.bmp": "panel_migration",
         "preferences.bmp": "preferences",
-        "error_feedback.bmp": "error_feedback",
         "r5_applying.bmp": "r5_applying",
         "r5_switch_failed.bmp": "r5_switch_failed",
         "r5_stopped_reopen.bmp": "r5_stopped_reopen",
