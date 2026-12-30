@@ -88,4 +88,4 @@ anti-capture-hardening.md[SQ5T]: F:记录未发布窗口隐私改动的局部测
 fullscreen-implementation-report.md[SQ6T]: F:说明全屏范围提示、窗口结果统计与通知去重的实现，列出双架构专项回归及真机验收矩阵 | R:code:NoMoreCapture-main/NoMoreCapture/guard.h,code:NoMoreCapture-main/NoMoreCapture/notify.c,code:NoMoreCapture-main/NoMoreCapture/control_panel.c | A:- | S:名单数和确认成功数不同。相同异常持续时只提示一次，解除后重现属于新事件。专项历史成绩不涵盖后续版本和真实录制。
 
 ===/<repository>/.github/workflows/===
-regression.yml[OQ6T]: F:在拉取请求和主分支推送时并行执行 Windows 双架构回归及调用目录隔离验证 | R:- | A:Regression | S:隔离作业也运行 Python 和 Node 单测，矩阵单项失败不取消其他作业。分层窗口用例在 Server 2022 返回错误 8，使用 Server 2025。
+regression.yml[OQ6T]: F:在拉取请求及主分支推送时并行验证 Windows 双架构回归与调用目录隔离 | R:- | A:Regression | S:隔离作业兼跑 Python 和 Node 单测。矩阵失败不取消其他作业。分层窗口测试在 Server 2022 返回错误 8，故使用 Server 2025。检出固定 v6 提交且不持久化凭据。
